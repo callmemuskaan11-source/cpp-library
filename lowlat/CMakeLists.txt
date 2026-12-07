@@ -67,3 +67,9 @@ enable_testing()
 
 # Configure the LowLat test targets.
 add_subdirectory(tests)
+
+# Build the standalone timer benchmark on request.
+option(LOWLAT_BUILD_BENCHMARKS "Build the LowLat benchmarks" OFF)
+if(LOWLAT_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
