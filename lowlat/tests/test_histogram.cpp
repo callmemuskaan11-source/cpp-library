@@ -1,13 +1,18 @@
 #include <lowlat/latency_histogram.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <streambuf>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -641,4 +646,139 @@ TEST(LatencyHistogramTest, PreservesDestinationFormattingWhenWriteThrows) {
     EXPECT_EQ(out.precision(), 7);
     EXPECT_EQ(out.fill(), '*');
     EXPECT_EQ(out.width(), 42);
+}
+
+namespace {
+
+void check_percentile_accuracy(const char* name, std::vector<std::uint64_t> reference) {
+    SCOPED_TRACE(name);
+    LatencyHistogram histogram;
+    for (const auto value : reference) {
+        histogram.record(value);
+    }
+    std::sort(reference.begin(), reference.end());
+    ASSERT_EQ(histogram.count(), reference.size());
+    ASSERT_EQ(histogram.percentile(0), reference.front());
+
+    // Percentiles in tenths of a percent give exact integer reference ranks.
+    constexpr std::array<unsigned, 12> positions{
+        1, 10, 100, 250, 333, 500, 750, 900, 950, 990, 999, 1000};
+    double max_error = 0.0;
+    unsigned max_error_position = 0;
+    auto previous = reference.front();
+    for (const auto position : positions) {
+        SCOPED_TRACE(position);
+        const auto rank = (reference.size() * position + 999) / 1000;
+        const auto expected = reference[rank - 1];
+        const auto actual = histogram.percentile(position / 10.0);
+        const auto lower = LatencyHistogram::bucket_bounds(
+            LatencyHistogram::bucket_index(expected)).lower;
+        EXPECT_EQ(actual, position == 1000 ? expected : std::max(lower, reference.front()));
+        EXPECT_GE(actual, previous);
+        ASSERT_LE(actual, expected);
+        if (expected == 0) {
+            EXPECT_EQ(actual, 0u);
+        } else {
+            const auto difference = expected - actual;
+            // Equivalent to 128 * difference < expected, without overflow.
+            EXPECT_LE(difference, (expected - 1) / 128);
+            const auto error = static_cast<double>(difference) / static_cast<double>(expected);
+            if (error > max_error) {
+                max_error = error;
+                max_error_position = position;
+            }
+        }
+        previous = actual;
+    }
+    EXPECT_EQ(histogram.percentile(100), reference.back());
+    std::printf("%s: %zu samples, max error %.9f%% at p%.1f, sizeof=%zu bytes\n",
+                name, reference.size(), 100 * max_error, max_error_position / 10.0,
+                sizeof(histogram));
+}
+
+}  // namespace
+
+TEST(LatencyHistogramTest, PercentileAccuracyAcrossDistributions) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    {
+        std::vector<std::uint64_t> increasing(2'000'000);
+        for (std::size_t index = 0; index < increasing.size(); ++index) {
+            increasing[index] = index + 1;
+        }
+        check_percentile_accuracy("Uniformly increasing", std::move(increasing));
+    }
+    check_percentile_accuracy("Identical", std::vector<std::uint64_t>(1024, 515));
+    check_percentile_accuracy("Same bucket", {512, 513, 514, 515, 515, 515, 515, 515});
+
+    std::vector<std::uint64_t> skewed(1024, 17);
+    for (unsigned exponent = 8; exponent < 64; ++exponent) {
+        skewed[exponent] = (std::uint64_t{1} << exponent) + 7;
+    }
+    check_percentile_accuracy("Highly skewed", std::move(skewed));
+
+    std::vector<std::uint64_t> bimodal(1024);
+    for (std::size_t index = 0; index < bimodal.size(); ++index) {
+        bimodal[index] = (index < 512 ? 40 : 65'536) + index % 19;
+    }
+    check_percentile_accuracy("Bimodal", std::move(bimodal));
+
+    std::vector<std::uint64_t> outliers(1024, 5);
+    outliers[0] = max;
+    outliers[1] = max - 1;
+    outliers[2] = std::uint64_t{1} << 63;
+    check_percentile_accuracy("Rare extreme outliers", std::move(outliers));
+
+    std::vector<std::uint64_t> zero_heavy(1024, 0);
+    for (std::size_t index = 0; index < 100; ++index) {
+        zero_heavy[index] = 510 + index;
+    }
+    check_percentile_accuracy("Zero-heavy", std::move(zero_heavy));
+
+    std::vector<std::uint64_t> boundaries;
+    for (unsigned exponent = 0; exponent < 64; ++exponent) {
+        const auto boundary = std::uint64_t{1} << exponent;
+        boundaries.insert(boundaries.end(), {boundary - 1, boundary, boundary + 1});
+    }
+    check_percentile_accuracy("Power-of-two boundaries", std::move(boundaries));
+
+    std::vector<std::uint64_t> near_max(1024);
+    for (std::size_t index = 0; index < near_max.size(); ++index) {
+        near_max[index] = max - (static_cast<std::uint64_t>(index) << 49);
+    }
+    check_percentile_accuracy("Near UINT64_MAX", std::move(near_max));
+
+    std::mt19937_64 random(0x4c6f774c6174ULL);
+    std::vector<std::uint64_t> wide_random(4096);
+    for (std::size_t index = 0; index < wide_random.size(); ++index) {
+        wide_random[index] = random() >> (index % 64);
+    }
+    check_percentile_accuracy("Seeded wide-range random", std::move(wide_random));
+}
+
+TEST(LatencyHistogramTest, PercentileRankTransitionsAcrossLargeGaps) {
+    constexpr auto high = std::uint64_t{1} << 63;
+    LatencyHistogram histogram;
+    histogram.record(1);
+    histogram.record(1);
+    histogram.record(high);
+    histogram.record(high);
+
+    EXPECT_EQ(histogram.percentile(std::nextafter(50.0, 0.0)), 1u);
+    EXPECT_EQ(histogram.percentile(50.0), 1u);
+    EXPECT_EQ(histogram.percentile(std::nextafter(50.0, 100.0)), high);
+
+    // On binary64, the exact stored 0.1 is above 1/10, but scaling it
+    // in double rounds to rank 1. Rank 2 would select the high bucket.
+    if constexpr (std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53) {
+        constexpr auto significand = 0x1999999999999aULL;
+        static_assert(significand * 10 > (std::uint64_t{1} << 56));
+        histogram.reset();
+        histogram.record(1);
+        for (int index = 1; index < 1000; ++index) {
+            histogram.record(high);
+        }
+        EXPECT_EQ(histogram.percentile(0.1), 1u);
+        EXPECT_EQ(histogram.percentile(std::nextafter(0.1, 100.0)), high);
+    }
 }

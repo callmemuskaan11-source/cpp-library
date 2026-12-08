@@ -14,3 +14,8 @@ include(GoogleTest)
 
 # Discover individual GoogleTest cases and register them with CTest.
 gtest_discover_tests(lowlat_tests)
+
+# Keep global allocation replacements out of the main test executable.
+add_executable(lowlat_allocation_tests test_histogram_allocations.cpp)
+target_link_libraries(lowlat_allocation_tests PRIVATE lowlat GTest::gtest_main)
+gtest_discover_tests(lowlat_allocation_tests)
