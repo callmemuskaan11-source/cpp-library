@@ -3,6 +3,7 @@ add_executable(lowlat_tests
     test_smoke.cpp
     test_common.cpp
     test_timer.cpp
+    test_histogram.cpp
 )
 
 # Use LowLat's compile settings and GoogleTest's test runner.
