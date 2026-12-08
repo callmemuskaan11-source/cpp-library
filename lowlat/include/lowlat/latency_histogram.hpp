@@ -5,7 +5,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
+#include <iostream>
 #include <limits>
+#include <locale>
+#include <ostream>
+#include <sstream>
 
 namespace lowlat {
 
@@ -159,6 +164,27 @@ public:
         }
         // The bucket counts sum to count_, so the scan always finds the rank.
         return max_;
+    }
+
+    // Cold path: formatting and I/O may allocate, lock, or make system calls.
+    // Interior percentiles are approximate bucket-based results.
+    void print_summary(std::ostream& out = std::cout) const {
+        std::ostringstream summary;
+        summary.imbue(std::locale::classic());
+        summary.exceptions(std::ios::failbit | std::ios::badbit);
+        summary << "Samples: " << count() << '\n'
+                << "Min: " << min() << " ns\n"
+                << "Mean: " << std::fixed << std::setprecision(2) << mean() << " ns\n"
+                << "p50 (approx): " << percentile(50) << " ns\n"
+                << "p90 (approx): " << percentile(90) << " ns\n"
+                << "p99 (approx): " << percentile(99) << " ns\n"
+                << "p99.9 (approx): " << percentile(99.9) << " ns\n"
+                << "Max: " << max() << " ns\n";
+
+        // Unformatted output leaves the destination's flags, precision, fill,
+        // and pending width untouched, even if writing throws.
+        const auto text = summary.str();
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
 
     // Values 0..255 map directly to singleton buckets, including zero.

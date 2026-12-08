@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <sstream>
+#include <streambuf>
+#include <type_traits>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -19,6 +22,8 @@ static_assert(noexcept(std::declval<const LatencyHistogram&>().percentile(50.0))
 static_assert(noexcept(std::declval<LatencyHistogram&>().merge(
     std::declval<const LatencyHistogram&>())));
 static_assert(noexcept(std::declval<LatencyHistogram&>().reset()));
+static_assert(std::is_same_v<decltype(std::declval<const LatencyHistogram&>().print_summary(
+                                 std::declval<std::ostream&>())), void>);
 
 TEST(LatencyHistogramTest, AllBucketsStartEmpty) {
     const LatencyHistogram histogram;
@@ -511,4 +516,129 @@ TEST(LatencyHistogramTest, ClearsEveryBucketAndStatisticAndCanBeReused) {
     reference.record(35);
     reference.record(515);
     expect_same_histogram(histogram, reference);
+}
+
+namespace {
+
+constexpr char kEmptySummary[] =
+    "Samples: 0\n"
+    "Min: 0 ns\n"
+    "Mean: 0.00 ns\n"
+    "p50 (approx): 0 ns\n"
+    "p90 (approx): 0 ns\n"
+    "p99 (approx): 0 ns\n"
+    "p99.9 (approx): 0 ns\n"
+    "Max: 0 ns\n";
+
+}  // namespace
+
+TEST(LatencyHistogramTest, PrintsEmptySummary) {
+    const LatencyHistogram histogram;
+    std::ostringstream out;
+    histogram.print_summary(out);
+    EXPECT_EQ(out.str(), kEmptySummary);
+}
+
+TEST(LatencyHistogramTest, PrintsSingleSampleSummary) {
+    LatencyHistogram histogram;
+    histogram.record(515);
+    std::ostringstream out;
+    histogram.print_summary(out);
+    EXPECT_EQ(out.str(),
+              "Samples: 1\n"
+              "Min: 515 ns\n"
+              "Mean: 515.00 ns\n"
+              "p50 (approx): 515 ns\n"
+              "p90 (approx): 515 ns\n"
+              "p99 (approx): 515 ns\n"
+              "p99.9 (approx): 515 ns\n"
+              "Max: 515 ns\n");
+}
+
+TEST(LatencyHistogramTest, PrintsKnownDistributionWithoutChangingHistogram) {
+    LatencyHistogram histogram;
+    for (std::uint64_t value = 1; value <= 1000; ++value) {
+        histogram.record(value);
+    }
+    const auto original = histogram;
+    std::ostringstream out;
+    histogram.print_summary(out);
+    EXPECT_EQ(out.str(),
+              "Samples: 1000\n"
+              "Min: 1 ns\n"
+              "Mean: 500.50 ns\n"
+              "p50 (approx): 500 ns\n"
+              "p90 (approx): 900 ns\n"
+              "p99 (approx): 988 ns\n"
+              "p99.9 (approx): 996 ns\n"
+              "Max: 1000 ns\n");
+    expect_same_histogram(histogram, original);
+}
+
+TEST(LatencyHistogramTest, PrintsSummaryAfterMergeAndReset) {
+    LatencyHistogram histogram;
+    histogram.record(10);
+    histogram.record(10);
+    LatencyHistogram source;
+    source.record(12);
+    histogram.merge(source);
+
+    std::ostringstream merged;
+    histogram.print_summary(merged);
+    EXPECT_EQ(merged.str(),
+              "Samples: 3\n"
+              "Min: 10 ns\n"
+              "Mean: 10.67 ns\n"
+              "p50 (approx): 10 ns\n"
+              "p90 (approx): 12 ns\n"
+              "p99 (approx): 12 ns\n"
+              "p99.9 (approx): 12 ns\n"
+              "Max: 12 ns\n");
+
+    histogram.reset();
+    std::ostringstream reset;
+    histogram.print_summary(reset);
+    EXPECT_EQ(reset.str(), kEmptySummary);
+}
+
+TEST(LatencyHistogramTest, PreservesDestinationFormatting) {
+    const LatencyHistogram histogram;
+    std::ostringstream out;
+    out.setf(std::ios::hex, std::ios::basefield);
+    out.setf(std::ios::scientific, std::ios::floatfield);
+    out.precision(7);
+    out.fill('*');
+    out.width(42);
+    const auto flags = out.flags();
+
+    histogram.print_summary(out);
+    EXPECT_EQ(out.str(), kEmptySummary);
+    EXPECT_EQ(out.flags(), flags);
+    EXPECT_EQ(out.precision(), 7);
+    EXPECT_EQ(out.fill(), '*');
+    EXPECT_EQ(out.width(), 42);
+}
+
+TEST(LatencyHistogramTest, PreservesDestinationFormattingWhenWriteThrows) {
+    class FailingBuffer : public std::streambuf {
+        std::streamsize xsputn(const char*, std::streamsize) override {
+            throw std::ios_base::failure("test write failure");
+        }
+    } buffer;
+
+    const LatencyHistogram histogram;
+    std::ostream out(&buffer);
+    out.exceptions(std::ios::badbit);
+    out.setf(std::ios::showpos);
+    out.precision(7);
+    out.fill('*');
+    out.width(42);
+    const auto flags = out.flags();
+
+    EXPECT_THROW(histogram.print_summary(out), std::ios_base::failure);
+    EXPECT_TRUE(out.bad());
+    EXPECT_EQ(out.flags(), flags);
+    EXPECT_EQ(out.precision(), 7);
+    EXPECT_EQ(out.fill(), '*');
+    EXPECT_EQ(out.width(), 42);
 }
