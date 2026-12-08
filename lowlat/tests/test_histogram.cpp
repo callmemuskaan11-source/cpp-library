@@ -10,6 +10,10 @@
 using lowlat::LatencyHistogram;
 
 static_assert(noexcept(std::declval<LatencyHistogram&>().record(std::uint64_t{})));
+static_assert(noexcept(std::declval<const LatencyHistogram&>().min()));
+static_assert(noexcept(std::declval<const LatencyHistogram&>().max()));
+static_assert(noexcept(std::declval<const LatencyHistogram&>().mean()));
+static_assert(noexcept(std::declval<const LatencyHistogram&>().count()));
 
 TEST(LatencyHistogramTest, AllBucketsStartEmpty) {
     const LatencyHistogram histogram;
@@ -103,4 +107,121 @@ TEST(LatencyHistogramTest, LowerBoundErrorIsBelowOneOver128) {
             EXPECT_LT(max_error, bounds.lower / 128) << index;
         }
     }
+}
+
+TEST(LatencyHistogramTest, EmptyStatisticsAreZero) {
+    const LatencyHistogram histogram;
+    EXPECT_EQ(histogram.min(), 0u);
+    EXPECT_EQ(histogram.max(), 0u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 0.0);
+    EXPECT_EQ(histogram.count(), 0u);
+}
+
+TEST(LatencyHistogramTest, ReportsSingleSample) {
+    LatencyHistogram histogram;
+    histogram.record(42);
+    EXPECT_EQ(histogram.min(), 42u);
+    EXPECT_EQ(histogram.max(), 42u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 42.0);
+    EXPECT_EQ(histogram.count(), 1u);
+}
+
+TEST(LatencyHistogramTest, ComputesFractionalMean) {
+    LatencyHistogram histogram;
+    histogram.record(10);
+    histogram.record(13);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 11.5);
+    EXPECT_EQ(histogram.count(), 2u);
+}
+
+TEST(LatencyHistogramTest, RepeatedSamplesPreserveTheirValue) {
+    LatencyHistogram histogram;
+    for (int i = 0; i < 5; ++i) {
+        histogram.record(37);
+    }
+    EXPECT_EQ(histogram.min(), 37u);
+    EXPECT_EQ(histogram.max(), 37u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 37.0);
+    EXPECT_EQ(histogram.count(), 5u);
+}
+
+TEST(LatencyHistogramTest, ZeroSamplesContributeToCountAndMean) {
+    LatencyHistogram histogram;
+    histogram.record(0);
+    histogram.record(0);
+    EXPECT_EQ(histogram.count(), 2u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 0.0);
+
+    histogram.record(9);
+    EXPECT_EQ(histogram.min(), 0u);
+    EXPECT_EQ(histogram.max(), 9u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 3.0);
+    EXPECT_EQ(histogram.count(), 3u);
+}
+
+TEST(LatencyHistogramTest, UpdatesExtremaInEitherOrder) {
+    LatencyHistogram increasing;
+    LatencyHistogram decreasing;
+    for (std::uint64_t value = 1; value <= 3; ++value) {
+        increasing.record(value);
+        decreasing.record(4 - value);
+        EXPECT_EQ(increasing.min(), 1u);
+        EXPECT_EQ(increasing.max(), value);
+        EXPECT_EQ(decreasing.min(), 4 - value);
+        EXPECT_EQ(decreasing.max(), 3u);
+    }
+    EXPECT_DOUBLE_EQ(increasing.mean(), 2.0);
+    EXPECT_DOUBLE_EQ(decreasing.mean(), 2.0);
+}
+
+TEST(LatencyHistogramTest, StatisticsUseOriginalValuesWithinABucket) {
+    LatencyHistogram histogram;
+    ASSERT_EQ(LatencyHistogram::bucket_index(513), LatencyHistogram::bucket_index(515));
+    histogram.record(513);
+    histogram.record(515);
+    EXPECT_EQ(histogram.min(), 513u);
+    EXPECT_EQ(histogram.max(), 515u);
+    EXPECT_DOUBLE_EQ(histogram.mean(), 514.0);
+}
+
+TEST(LatencyHistogramTest, SupportsMaxSamplesAndRepeatedCarries) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    LatencyHistogram histogram;
+    for (std::uint64_t count = 1; count <= 3; ++count) {
+        histogram.record(max);
+        EXPECT_EQ(histogram.min(), max);
+        EXPECT_EQ(histogram.max(), max);
+        EXPECT_DOUBLE_EQ(histogram.mean(), static_cast<double>(max));
+        EXPECT_EQ(histogram.count(), count);
+    }
+}
+
+TEST(LatencyHistogramTest, RetainsLowWordAfterCarry) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto remainder = std::uint64_t{1} << 60;
+    LatencyHistogram histogram;
+    histogram.record(max);
+    histogram.record(remainder + 1);
+    histogram.record(0);
+    histogram.record(0);
+
+    // The exact sum is 2^64 + 2^60, so division by four is exact in double.
+    EXPECT_DOUBLE_EQ(histogram.mean(), 0x1.1p62);
+    EXPECT_EQ(histogram.count(), 4u);
+}
+
+TEST(LatencyHistogramTest, TotalCountEqualsSumOfBucketCounts) {
+    LatencyHistogram histogram;
+    histogram.record(0);
+    histogram.record(255);
+    histogram.record(512);
+    histogram.record(515);
+    histogram.record(std::numeric_limits<std::uint64_t>::max());
+
+    std::uint64_t total = 0;
+    for (std::size_t index = 0; index < LatencyHistogram::kBucketCount; ++index) {
+        total += histogram.bucket_count(index);
+    }
+    EXPECT_EQ(total, 5u);
+    EXPECT_EQ(histogram.count(), total);
 }

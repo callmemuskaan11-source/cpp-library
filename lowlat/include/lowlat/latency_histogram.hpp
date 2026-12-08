@@ -27,12 +27,49 @@ public:
         std::uint64_t upper;  // Inclusive, so the final bound fits in uint64_t.
     };
 
-    // A full bucket saturates at UINT64_MAX. Further samples in it are ignored.
+    // Once the total reaches UINT64_MAX, reject further samples entirely.
+    // Each bucket count is bounded by the total, so no bucket can wrap.
     void record(std::uint64_t value_ns) noexcept {
-        auto& counter = buckets_[bucket_index(value_ns)];
-        if (counter != kCounterMax) {
-            ++counter;
+        if (count_ == kCounterMax) {
+            return;
         }
+        ++buckets_[bucket_index(value_ns)];
+        ++count_;
+        if (value_ns < min_) {
+            min_ = value_ns;
+        }
+        if (value_ns > max_) {
+            max_ = value_ns;
+        }
+
+        // Unsigned wrap in the low word produces a carry into the high word.
+        // At most UINT64_MAX samples of UINT64_MAX fit in the two words.
+        const auto previous_low = sum_low_;
+        sum_low_ += value_ns;
+        sum_high_ += sum_low_ < previous_low;
+    }
+
+    std::uint64_t min() const noexcept {
+        return count_ == 0 ? 0 : min_;
+    }
+
+    std::uint64_t max() const noexcept {
+        return max_;
+    }
+
+    // The integer sum is exact. Conversion and division can round, and the
+    // precision of the long double intermediate varies by platform.
+    double mean() const noexcept {
+        if (count_ == 0) {
+            return 0.0;
+        }
+        const auto sum = static_cast<long double>(sum_high_) * 0x1p64L
+                       + static_cast<long double>(sum_low_);
+        return static_cast<double>(sum / static_cast<long double>(count_));
+    }
+
+    std::uint64_t count() const noexcept {
+        return count_;
     }
 
     // Values 0..255 map directly to singleton buckets, including zero.
@@ -87,6 +124,11 @@ private:
     }
 
     std::array<std::uint64_t, kBucketCount> buckets_{};
+    std::uint64_t count_ = 0;
+    std::uint64_t min_ = kCounterMax;
+    std::uint64_t max_ = 0;
+    std::uint64_t sum_low_ = 0;
+    std::uint64_t sum_high_ = 0;
 };
 
 }  // namespace lowlat
