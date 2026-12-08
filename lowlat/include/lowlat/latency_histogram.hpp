@@ -94,6 +94,44 @@ public:
         return count_;
     }
 
+    // O(kBucketCount) time and O(1) auxiliary space. Callers must prevent
+    // concurrent access to the destination and concurrent writes to the source.
+    // Reject the entire merge if the combined count would exceed UINT64_MAX.
+    void merge(const LatencyHistogram& other) noexcept {
+        if (other.count_ == 0 || other.count_ > kCounterMax - count_) {
+            return;
+        }
+
+        // Compute both words before writing either one, including on self-merge.
+        const auto combined_low = sum_low_ + other.sum_low_;
+        const auto carry = combined_low < sum_low_;
+        const auto combined_high = sum_high_ + other.sum_high_ + carry;
+
+        // Every combined bucket count is bounded by the combined total.
+        for (std::size_t index = 0; index < kBucketCount; ++index) {
+            buckets_[index] += other.buckets_[index];
+        }
+        count_ += other.count_;
+        if (other.min_ < min_) {
+            min_ = other.min_;
+        }
+        if (other.max_ > max_) {
+            max_ = other.max_;
+        }
+        sum_low_ = combined_low;
+        sum_high_ = combined_high;
+    }
+
+    // Restore the empty state in O(kBucketCount) time and O(1) auxiliary space.
+    void reset() noexcept {
+        buckets_.fill(0);
+        count_ = 0;
+        min_ = kCounterMax;
+        max_ = 0;
+        sum_low_ = 0;
+        sum_high_ = 0;
+    }
+
     // Nearest rank on the 0..100 scale. Empty histograms and NaN return zero.
     // Infinities clamp to the exact endpoints. Interior results use the
     // bucket's lower bound, with < 0.78125% value error at the selected

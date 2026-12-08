@@ -16,6 +16,9 @@ static_assert(noexcept(std::declval<const LatencyHistogram&>().max()));
 static_assert(noexcept(std::declval<const LatencyHistogram&>().mean()));
 static_assert(noexcept(std::declval<const LatencyHistogram&>().count()));
 static_assert(noexcept(std::declval<const LatencyHistogram&>().percentile(50.0)));
+static_assert(noexcept(std::declval<LatencyHistogram&>().merge(
+    std::declval<const LatencyHistogram&>())));
+static_assert(noexcept(std::declval<LatencyHistogram&>().reset()));
 
 TEST(LatencyHistogramTest, AllBucketsStartEmpty) {
     const LatencyHistogram histogram;
@@ -338,4 +341,174 @@ TEST(LatencyHistogramTest, PercentileRankIsBoundedForMaxSampleCount) {
     const auto near_top = lowlat::detail::percentile_rank(std::nextafter(100.0, 0.0), max);
     EXPECT_GE(near_top, max - 8192);
     EXPECT_LE(near_top, max);
+}
+
+namespace {
+
+void expect_same_histogram(const LatencyHistogram& actual, const LatencyHistogram& expected) {
+    EXPECT_EQ(actual.count(), expected.count());
+    EXPECT_EQ(actual.min(), expected.min());
+    EXPECT_EQ(actual.max(), expected.max());
+    EXPECT_DOUBLE_EQ(actual.mean(), expected.mean());
+    for (double p : {0.0, 25.0, 50.0, 75.0, 90.0, 99.0, 99.9, 100.0}) {
+        EXPECT_EQ(actual.percentile(p), expected.percentile(p)) << p;
+    }
+    for (std::size_t index = 0; index < LatencyHistogram::kBucketCount; ++index) {
+        EXPECT_EQ(actual.bucket_count(index), expected.bucket_count(index)) << index;
+    }
+}
+
+}  // namespace
+
+TEST(LatencyHistogramTest, MergesEmptyHistograms) {
+    LatencyHistogram destination;
+    const LatencyHistogram empty;
+    destination.merge(empty);
+    expect_same_histogram(destination, empty);
+
+    destination.record(515);
+    const auto original = destination;
+    destination.merge(empty);
+    expect_same_histogram(destination, original);
+}
+
+TEST(LatencyHistogramTest, MergesPopulatedSourceIntoEmptyDestination) {
+    LatencyHistogram source;
+    source.record(0);
+    source.record(515);
+    source.record(std::numeric_limits<std::uint64_t>::max());
+    const auto original = source;
+
+    LatencyHistogram destination;
+    destination.merge(source);
+    expect_same_histogram(destination, original);
+    expect_same_histogram(source, original);
+}
+
+TEST(LatencyHistogramTest, RepeatedMergesMatchDirectRecording) {
+    LatencyHistogram destination;
+    destination.record(513);
+    destination.record(900);
+
+    LatencyHistogram source;
+    source.record(0);
+    source.record(515);  // Shares a bucket with 513.
+    source.record(1025);
+    const auto original = source;
+
+    auto reference = destination;
+    for (int i = 0; i < 2; ++i) {
+        destination.merge(source);
+        reference.record(0);
+        reference.record(515);
+        reference.record(1025);
+        expect_same_histogram(destination, reference);
+        expect_same_histogram(source, original);
+    }
+}
+
+TEST(LatencyHistogramTest, MergeCarriesBetweenSumWords) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto remainder = std::uint64_t{1} << 60;
+    LatencyHistogram destination;
+    destination.record(max);
+    destination.record(max);
+    LatencyHistogram source;
+    source.record(remainder + 2);
+    source.record(0);
+
+    auto reference = destination;
+    reference.record(remainder + 2);
+    reference.record(0);
+    destination.merge(source);
+
+    // The combined sum is 2^65 + 2^60, including a carry into a nonzero high word.
+    EXPECT_DOUBLE_EQ(destination.mean(), 0x1.08p63);
+    expect_same_histogram(destination, reference);
+}
+
+TEST(LatencyHistogramTest, SelfMergeMatchesRecordingEachSampleTwice) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    LatencyHistogram histogram;
+    histogram.record(0);
+    histogram.record(515);
+    histogram.record(max);
+    histogram.record(max);
+
+    auto reference = histogram;
+    reference.record(0);
+    reference.record(515);
+    reference.record(max);
+    reference.record(max);
+    histogram.merge(histogram);
+    expect_same_histogram(histogram, reference);
+}
+
+TEST(LatencyHistogramTest, RejectsOverflowingMergesAndRecordsAtCapacity) {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    LatencyHistogram power;
+    power.record(8);
+    LatencyHistogram destination;
+    for (unsigned exponent = 1; exponent < 64; ++exponent) {
+        power.merge(power);
+        ASSERT_EQ(power.count(), std::uint64_t{1} << exponent);
+        destination.merge(power);
+    }
+
+    // The sum of powers from 2^1 through 2^63 leaves one slot.
+    ASSERT_EQ(destination.count(), max - 1);
+    EXPECT_EQ(destination.bucket_count(8), max - 1);
+    EXPECT_DOUBLE_EQ(destination.mean(), 8.0);
+    const auto almost_full = destination;
+
+    LatencyHistogram too_large;
+    too_large.record(0);
+    too_large.record(max);
+    const auto original_source = too_large;
+    destination.merge(too_large);
+    expect_same_histogram(destination, almost_full);
+    expect_same_histogram(too_large, original_source);
+
+    destination.merge(destination);
+    expect_same_histogram(destination, almost_full);
+
+    LatencyHistogram last_sample;
+    last_sample.record(0);
+    destination.merge(last_sample);
+    ASSERT_EQ(destination.count(), max);
+    EXPECT_EQ(destination.bucket_count(8), max - 1);
+    EXPECT_EQ(destination.bucket_count(0), 1u);
+    EXPECT_EQ(destination.min(), 0u);
+    EXPECT_EQ(destination.max(), 8u);
+    EXPECT_DOUBLE_EQ(destination.mean(), 8.0);
+
+    const auto full = destination;
+    destination.merge(last_sample);
+    expect_same_histogram(destination, full);
+    destination.record(max);
+    expect_same_histogram(destination, full);
+    destination.record(8);
+    expect_same_histogram(destination, full);
+}
+
+TEST(LatencyHistogramTest, ResetsEmptyHistogram) {
+    LatencyHistogram histogram;
+    histogram.reset();
+    expect_same_histogram(histogram, LatencyHistogram{});
+}
+
+TEST(LatencyHistogramTest, ClearsEveryBucketAndStatisticAndCanBeReused) {
+    LatencyHistogram histogram;
+    for (std::size_t index = 0; index < LatencyHistogram::kBucketCount; ++index) {
+        histogram.record(LatencyHistogram::bucket_bounds(index).lower);
+    }
+    histogram.reset();
+    expect_same_histogram(histogram, LatencyHistogram{});
+
+    histogram.record(35);
+    histogram.record(515);
+    LatencyHistogram reference;
+    reference.record(35);
+    reference.record(515);
+    expect_same_histogram(histogram, reference);
 }
