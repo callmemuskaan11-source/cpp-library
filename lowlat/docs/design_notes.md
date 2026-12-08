@@ -134,3 +134,129 @@ and compiled and linked without sanitizer flags.
 The optional `rdtsc` implementation is deferred. TSan execution remains
 blocked by the WSL2 runtime startup error `FATAL: ThreadSanitizer: unexpected memory mapping`
 documented in Stage 0. Stage 1 has no passing TSan result.
+
+# Stage 2 — Latency histogram
+
+## Bucket layout and storage
+
+`LatencyHistogram` summarizes nanosecond samples over the full `uint64_t`
+range using fixed storage. Values 0 through 255 each have an exact bucket.
+Each of the 56 power-of-two intervals starting at `2^e`, for `e = 8..63`,
+has 128 equal-width sub-buckets. For a grouped value `v`, let
+`e = floor(log2(v))` and `s = e - 7`. The bucket width is `2^s` and its
+index is `256 + (e - 8) * 128 + ((v >> s) & 127)`. The highest set bit is
+found in six fixed binary-search steps.
+
+| Sample | Bucket index | Inclusive bounds |
+|---|---:|---|
+| 0 | 0 | 0–0 |
+| 255 | 255 | 255–255 |
+| 256 | `256 + 0 + 0 = 256` | 256–257 |
+| 515 | `256 + 128 + 0 = 384` | 512–515 |
+| 516 | `256 + 128 + 1 = 385` | 516–519 |
+| `UINT64_MAX` | `256 + 55 * 128 + 127 = 7423` | `0xff00000000000000`–`UINT64_MAX` |
+
+The 7,424 counters use 59,392 bytes. Five aggregate words add 40 bytes,
+for a measured `sizeof(LatencyHistogram)` of 59,432 bytes on this platform.
+The full footprint is paid per instance and stays fixed as samples accumulate.
+
+## Statistical aggregation, merge, and reset
+
+Each accepted `record()` updates one bucket, the count, the exact extrema,
+and the exact sum of original samples. The sum uses two unsigned words and
+represents `high * 2^64 + low`. A low word smaller after addition signals a
+carry into the high word. Even the largest allowed count of maximum-valued
+samples fits in those two words. `mean()` converts the sum and count to
+floating point only when queried. The division uses `long double` and the
+result is returned as `double`, so rounding and platform precision apply.
+Empty statistical queries return zero.
+
+At `UINT64_MAX` samples, recording discards further samples without changing
+any state. Merge tests used repeated self-merging to reach that limit and
+verified rejection of further records and overflowing merges.
+
+`merge()` adds corresponding buckets and combines the exact extrema, count,
+and sum. It checks the source count against `UINT64_MAX - destination.count()`
+before writing any state. Overflow silently rejects the entire merge under
+the current `void` API. Self-merge doubles the counts and sum while preserving
+extrema. Both result words are computed before either is written so aliasing
+cannot change an input word halfway through the calculation. `reset()` clears
+the array and restores the aggregate initial values so storage can be reused.
+
+The histogram is single-threaded. Callers must synchronize access involving
+writes. During merge, callers must prevent concurrent access to the
+destination and concurrent writes to the source.
+
+## Percentiles and summary reporting
+
+Interior percentiles use nearest rank, `ceil(p * count / 100)`, clamped to
+the valid one-based rank range. The query scans cumulative bucket counts and
+returns the selected bucket's lower bound, raised to the recorded minimum
+if needed. Zero is exact. For a positive value in a grouped interval, the
+underestimate is less than one bucket width, which is `2^e / 128`. Since the
+value is at least `2^e`, relative bucket-value error is strictly below
+`1/128 = 0.78125%` at the selected rank.
+
+Empty histograms and NaN return zero. Percentiles at or below 0 return the
+exact minimum, and those at or above 100 return the exact maximum. Infinities
+follow the corresponding endpoint rules. Interior rank arithmetic uses
+`double`, and the implementation guards conversion at `2^64`. Rounding
+near integer rank boundaries or at large counts can change the selected
+rank. A rank change across a large sample gap can cause a large value change
+independently of bucket approximation.
+
+`print_summary()` accepts a caller-supplied stream and defaults to
+`std::cout`. It uses classic-locale formatting and an unformatted write,
+preserving destination flags, precision, fill, and width even on output
+failure. Its cold-path formatting and I/O may allocate, lock, or make system
+calls.
+
+## Allocation and accuracy verification
+
+`lowlat_allocation_tests` isolates global C++ allocation replacements in a
+separate executable. Tracking is thread-local and enabled only around each
+operation. The positive control detected 1 request. Exactly 1,000,000
+`record()` calls were accepted with 0 covered requests. `percentile()`,
+`min()`, `max()`, `mean()`, `count()`, `merge()`, and `reset()` each recorded
+0 covered requests. Direct `malloc` calls, operating-system allocations, and
+allocations on other threads are outside the tracker’s coverage.
+
+Accuracy tests independently sorted the original samples and computed exact
+integer nearest ranks for the requested decimal percentiles. They checked
+p50, p90, p95, p99, p99.9, additional positions, monotonicity, exact p0 and
+p100, and exact zero values. Separate large-gap tests exercised floating-point
+rank rounding. The maximum observed bucket-value error was 0.582524272% at
+p50 in the same-bucket distribution.
+
+| Distribution | Maximum observed error |
+|---|---:|
+| Uniformly increasing | 0.402526316% |
+| Identical | 0% |
+| Same bucket | 0.582524272% |
+| Highly skewed | 0.170606873% |
+| Bimodal | 0.027458279% |
+| Rare extreme outliers | 0.390625000% |
+| Zero-heavy | 0.500834725% |
+| Power-of-two boundaries | 0.390577503% |
+| Near `UINT64_MAX` | 0.400000000% |
+| Seeded wide-range random | 0.513601554% |
+
+## Complexity and final verification
+
+| Operation | Time |
+|---|---|
+| `record()`, `min()`, `max()`, `mean()`, `count()` | O(1) |
+| `percentile()`, `merge()`, `reset()` | O(B) worst case for B buckets |
+| `print_summary()` | O(B) plus formatting and I/O |
+
+Both test executables built with GCC 13.3.0 and CMake 3.28.3 under WSL2.
+Both configurations retained `-Wall -Wextra -Wpedantic -Werror`.
+Release used `-O3 -DNDEBUG` without sanitizers and passed 54/54 tests
+in 0.54 s. Debug used `-g -fsanitize=address,undefined` with frame pointers
+and nonrecovering UBSan, and passed 54/54 tests in 6.41 s outside the
+sandbox with leak checking enabled. The accuracy run confirmed the
+59,432-byte object size after 2,000,000 samples.
+
+TSan execution remains blocked by the WSL2 startup error
+`FATAL: ThreadSanitizer: unexpected memory mapping` documented in Stage 0.
+Histogram recording latency has not been measured.
