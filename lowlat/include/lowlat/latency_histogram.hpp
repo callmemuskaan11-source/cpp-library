@@ -2,11 +2,33 @@
 
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 
 namespace lowlat {
+
+namespace detail {
+
+// Requires 0 < p < 100 and count > 0. Multiplying before dividing avoids
+// premature underflow for tiny p. Rounding can shift the rank across an
+// integer boundary, especially when count is large.
+inline std::uint64_t percentile_rank(double p, std::uint64_t count) noexcept {
+    const auto rounded = std::ceil(p * static_cast<double>(count) / 100.0);
+    if (rounded <= 1.0) {
+        return 1;
+    }
+    // Comparing with a floating-point UINT64_MAX is insufficient because
+    // that conversion can itself round to 2^64.
+    if (rounded >= 0x1p64) {
+        return count;
+    }
+    const auto rank = static_cast<std::uint64_t>(rounded);
+    return rank < count ? rank : count;
+}
+
+}  // namespace detail
 
 // Fixed-size histogram. Concurrent access requires external synchronization
 // whenever any caller records a sample.
@@ -70,6 +92,35 @@ public:
 
     std::uint64_t count() const noexcept {
         return count_;
+    }
+
+    // Nearest rank on the 0..100 scale. Empty histograms and NaN return zero.
+    // Infinities clamp to the exact endpoints. Interior results use the
+    // bucket's lower bound, with < 0.78125% value error at the selected
+    // positive rank, apart from floating-point rank rounding.
+    // O(kBucketCount) time and O(1) extra space. record() remains O(1).
+    std::uint64_t percentile(double p) const noexcept {
+        if (count_ == 0 || std::isnan(p)) {
+            return 0;
+        }
+        if (p <= 0.0) {
+            return min_;
+        }
+        if (p >= 100.0) {
+            return max_;
+        }
+
+        const auto rank = detail::percentile_rank(p, count_);
+        std::uint64_t cumulative = 0;
+        for (std::size_t index = 0; index < kBucketCount; ++index) {
+            cumulative += buckets_[index];  // Bounded by count_.
+            if (cumulative >= rank) {
+                const auto lower = bucket_bounds(index).lower;
+                return lower < min_ ? min_ : lower;
+            }
+        }
+        // The bucket counts sum to count_, so the scan always finds the rank.
+        return max_;
     }
 
     // Values 0..255 map directly to singleton buckets, including zero.
