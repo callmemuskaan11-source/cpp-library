@@ -11,22 +11,46 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace {
 
-using lowlat::SpscRingBuffer;
 using Sequence = std::uint64_t;
 using Clock = std::chrono::steady_clock;
 constexpr auto kInitialOutput = std::numeric_limits<Sequence>::max();
 
 enum class StartOrder { together, producer_first, consumer_first };
 
-template <typename T, std::size_t Capacity, typename MakeValue, typename Matches>
+template <template <typename, std::size_t> class Implementation>
+struct QueueVersion {
+    template <typename T, std::size_t Capacity>
+    using Queue = Implementation<T, Capacity>;
+};
+
+using Baseline = QueueVersion<lowlat::SpscRingBuffer>;
+using Padded = QueueVersion<lowlat::SpscRingBufferPadded>;
+using QueueVersions = testing::Types<Baseline, Padded>;
+
+template <typename Version>
+class SpscStressTest : public testing::Test {};
+
+struct QueueVersionNames {
+    template <typename Version>
+    static std::string GetName(int) {
+        return std::is_same_v<Version, Baseline> ? "V1" : "V2";
+    }
+};
+
+TYPED_TEST_SUITE(SpscStressTest, QueueVersions, QueueVersionNames);
+
+template <typename Version, typename T, std::size_t Capacity, typename MakeValue,
+          typename Matches>
 void stress_transfer(Sequence count, MakeValue make_value, Matches matches,
                      StartOrder order = StartOrder::together, bool observe = false) {
-    SpscRingBuffer<T, Capacity> queue;
+    typename Version::template Queue<T, Capacity> queue;
     const auto deadline = Clock::now() + std::chrono::seconds(90);
     std::atomic<bool> start{false};
     std::atomic<bool> first_retry{false};
@@ -189,35 +213,35 @@ void stress_transfer(Sequence count, MakeValue make_value, Matches matches,
     }
 }
 
-template <std::size_t Capacity>
+template <typename Version, std::size_t Capacity>
 void stress_integers(Sequence count, StartOrder order = StartOrder::together,
                      bool observe = false) {
-    stress_transfer<Sequence, Capacity>(
+    stress_transfer<Version, Sequence, Capacity>(
         count, [](Sequence value) { return value; },
         [](Sequence value, Sequence expected) { return value == expected; }, order, observe);
 }
 
-TEST(SpscStressTest, TransfersTenMillionIntegers) {
-    stress_integers<1024>(10'000'000);
+TYPED_TEST(SpscStressTest, TransfersTenMillionIntegers) {
+    stress_integers<TypeParam, 1024>(10'000'000);
 }
 
-TEST(SpscStressTest, ReusesSingleSlot) {
-    stress_integers<1>(100'000);
+TYPED_TEST(SpscStressTest, ReusesSingleSlot) {
+    stress_integers<TypeParam, 1>(100'000);
 }
 
-TEST(SpscStressTest, WrapsAtMultipleCapacities) {
-    stress_integers<2>(250'000);
-    stress_integers<8>(250'000);
-    stress_integers<64>(250'000);
-    stress_integers<4096>(250'000);
+TYPED_TEST(SpscStressTest, WrapsAtMultipleCapacities) {
+    stress_integers<TypeParam, 2>(250'000);
+    stress_integers<TypeParam, 8>(250'000);
+    stress_integers<TypeParam, 64>(250'000);
+    stress_integers<TypeParam, 4096>(250'000);
 }
 
-TEST(SpscStressTest, ProducerLeadForcesFullQueue) {
-    stress_integers<8>(100'000, StartOrder::producer_first);
+TYPED_TEST(SpscStressTest, ProducerLeadForcesFullQueue) {
+    stress_integers<TypeParam, 8>(100'000, StartOrder::producer_first);
 }
 
-TEST(SpscStressTest, ConsumerLeadForcesEmptyQueue) {
-    stress_integers<8>(100'000, StartOrder::consumer_first);
+TYPED_TEST(SpscStressTest, ConsumerLeadForcesEmptyQueue) {
+    stress_integers<TypeParam, 8>(100'000, StartOrder::consumer_first);
 }
 
 struct Payload {
@@ -234,8 +258,8 @@ Payload make_payload(Sequence sequence) {
     return result;
 }
 
-TEST(SpscStressTest, PublishesEveryPayloadField) {
-    stress_transfer<Payload, 64>(
+TYPED_TEST(SpscStressTest, PublishesEveryPayloadField) {
+    stress_transfer<TypeParam, Payload, 64>(
         250'000, make_payload, [](const Payload& value, Sequence expected) {
             const auto reference = make_payload(expected);
             return value.sequence == reference.sequence &&
@@ -280,10 +304,10 @@ struct Tracked {
     }
 };
 
-TEST(SpscStressTest, TransfersMoveOnlyOwnership) {
+TYPED_TEST(SpscStressTest, TransfersMoveOnlyOwnership) {
     constexpr Sequence count = 100'000;
     LifetimeCounts counts;
-    stress_transfer<std::unique_ptr<Tracked>, 64>(
+    stress_transfer<TypeParam, std::unique_ptr<Tracked>, 64>(
         count, [&](Sequence sequence) { return std::make_unique<Tracked>(counts, sequence); },
         [](const std::unique_ptr<Tracked>& value, Sequence expected) {
             return value && value->sequence == expected;
@@ -292,18 +316,18 @@ TEST(SpscStressTest, TransfersMoveOnlyOwnership) {
     counts.verify(count + 1);
 }
 
-TEST(SpscStressTest, BalancesNonTrivialObjectLifetimes) {
+TYPED_TEST(SpscStressTest, BalancesNonTrivialObjectLifetimes) {
     constexpr Sequence count = 100'000;
     LifetimeCounts counts;
-    stress_transfer<Tracked, 64>(
+    stress_transfer<TypeParam, Tracked, 64>(
         count, [&](Sequence sequence) { return Tracked(counts, sequence); },
         [](const Tracked& value, Sequence expected) { return value.sequence == expected; });
     // One local and one slot construction per push, plus the consumer output.
     counts.verify(2 * count + 1);
 }
 
-TEST(SpscStressTest, ObservesQueueDuringTransfer) {
-    stress_integers<64>(250'000, StartOrder::together, true);
+TYPED_TEST(SpscStressTest, ObservesQueueDuringTransfer) {
+    stress_integers<TypeParam, 64>(250'000, StartOrder::together, true);
 }
 
 TEST(SpscStressTest, ModelsUnsignedRolloverWithEightBitCounters) {

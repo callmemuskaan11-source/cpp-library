@@ -13,19 +13,35 @@
 
 namespace {
 
-using lowlat::SpscRingBuffer;
-using IntQueue = SpscRingBuffer<int, 4>;
+template <typename T>
+class SpscRingBufferTest : public testing::Test {};
 
-static_assert(!std::is_copy_constructible_v<IntQueue>);
-static_assert(!std::is_copy_assignable_v<IntQueue>);
-static_assert(!std::is_move_constructible_v<IntQueue>);
-static_assert(!std::is_move_assignable_v<IntQueue>);
-static_assert(noexcept(std::declval<IntQueue&>().try_push(1)));
-static_assert(noexcept(std::declval<IntQueue&>().try_push(std::declval<const int&>())));
-static_assert(noexcept(std::declval<IntQueue&>().try_pop(std::declval<int&>())));
+using IntegerQueues = testing::Types<lowlat::SpscRingBuffer<int, 4>,
+                                     lowlat::SpscRingBufferPadded<int, 4>>;
 
-TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
-    IntQueue queue;
+struct QueueVersionNames {
+    template <typename Queue>
+    static std::string GetName(int) {
+        return std::is_same_v<Queue, lowlat::SpscRingBuffer<int, 4>> ? "V1" : "V2";
+    }
+};
+
+TYPED_TEST_SUITE(SpscRingBufferTest, IntegerQueues, QueueVersionNames);
+
+template <typename Prototype, typename T, std::size_t N>
+using QueueFor = std::conditional_t<std::is_same_v<Prototype, lowlat::SpscRingBuffer<int, 4>>,
+                                    lowlat::SpscRingBuffer<T, N>, lowlat::SpscRingBufferPadded<T, N>>;
+
+TYPED_TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
+    static_assert(!std::is_copy_constructible_v<TypeParam>);
+    static_assert(!std::is_copy_assignable_v<TypeParam>);
+    static_assert(!std::is_move_constructible_v<TypeParam>);
+    static_assert(!std::is_move_assignable_v<TypeParam>);
+    static_assert(noexcept(std::declval<TypeParam&>().try_push(1)));
+    static_assert(noexcept(std::declval<TypeParam&>().try_push(std::declval<const int&>())));
+    static_assert(noexcept(std::declval<TypeParam&>().try_pop(std::declval<int&>())));
+
+    TypeParam queue;
     int out = 42;
     EXPECT_TRUE(queue.empty());
     EXPECT_EQ(queue.size_approx(), 0U);
@@ -33,8 +49,8 @@ TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
     EXPECT_EQ(out, 42);
 }
 
-TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
-    IntQueue queue;
+TYPED_TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
+    TypeParam queue;
     const int value = 42;
     ASSERT_TRUE(queue.try_push(value));
     EXPECT_FALSE(queue.empty());
@@ -46,8 +62,8 @@ TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
     EXPECT_TRUE(queue.empty());
 }
 
-TEST(SpscRingBufferTest, UsesEverySlotAndPreservesFifoAcrossWraparound) {
-    IntQueue queue;
+TYPED_TEST(SpscRingBufferTest, UsesEverySlotAndPreservesFifoAcrossWraparound) {
+    TypeParam queue;
     for (int round = 0; round < 100; ++round) {
         const int first = round * 5;
         for (int offset = 0; offset < 4; ++offset) {
@@ -71,8 +87,8 @@ TEST(SpscRingBufferTest, UsesEverySlotAndPreservesFifoAcrossWraparound) {
     }
 }
 
-TEST(SpscRingBufferTest, CapacityOneCanBeReused) {
-    SpscRingBuffer<int, 1> queue;
+TYPED_TEST(SpscRingBufferTest, CapacityOneCanBeReused) {
+    QueueFor<TypeParam, int, 1> queue;
     int out = -1;
     for (int value = 0; value < 10; ++value) {
         ASSERT_TRUE(queue.try_push(value));
@@ -85,8 +101,8 @@ TEST(SpscRingBufferTest, CapacityOneCanBeReused) {
     }
 }
 
-TEST(SpscRingBufferTest, FailedPushPreservesMoveOnlyInput) {
-    SpscRingBuffer<std::unique_ptr<int>, 1> queue;
+TYPED_TEST(SpscRingBufferTest, FailedPushPreservesMoveOnlyInput) {
+    QueueFor<TypeParam, std::unique_ptr<int>, 1> queue;
     ASSERT_TRUE(queue.try_push(std::make_unique<int>(1)));
 
     auto input = std::make_unique<int>(2);
@@ -106,8 +122,8 @@ TEST(SpscRingBufferTest, FailedPushPreservesMoveOnlyInput) {
     EXPECT_EQ(out.get(), original);
 }
 
-TEST(SpscRingBufferTest, SupportsStringCopiesAndMoves) {
-    SpscRingBuffer<std::string, 2> queue;
+TYPED_TEST(SpscRingBufferTest, SupportsStringCopiesAndMoves) {
+    QueueFor<TypeParam, std::string, 2> queue;
     const std::string first(128, 'a');
     std::string second(128, 'b');
     ASSERT_TRUE(queue.try_push(first));
@@ -145,13 +161,13 @@ struct Tracked {
 
 static_assert(!std::is_default_constructible_v<Tracked>);
 
-TEST(SpscRingBufferTest, DestroysPoppedAndRemainingElementsExactlyOnce) {
+TYPED_TEST(SpscRingBufferTest, DestroysPoppedAndRemainingElementsExactlyOnce) {
     LifetimeCounts counts;
     {
         const Tracked input(counts, 42);
         Tracked out(counts, 0);
         {
-            SpscRingBuffer<Tracked, 2> queue;
+            QueueFor<TypeParam, Tracked, 2> queue;
             EXPECT_EQ(counts.constructed, 2);
             ASSERT_TRUE(queue.try_push(input));
             ASSERT_TRUE(queue.try_push(input));
@@ -183,8 +199,8 @@ struct alignas(128) OverAligned {
     OverAligned(const OverAligned&) = default;
 };
 
-TEST(SpscRingBufferTest, AlignsEverySlotForOverAlignedElements) {
-    SpscRingBuffer<OverAligned, 4> queue;
+TYPED_TEST(SpscRingBufferTest, AlignsEverySlotForOverAlignedElements) {
+    QueueFor<TypeParam, OverAligned, 4> queue;
     for (int value = 0; value < 4; ++value) {
         ASSERT_TRUE(queue.try_push(OverAligned{value}));
     }
@@ -212,11 +228,10 @@ struct ThrowingCopy {
     ThrowingCopy& operator=(ThrowingCopy&&) noexcept = default;
 };
 
-static_assert(!noexcept(std::declval<SpscRingBuffer<ThrowingCopy, 2>&>().try_push(
-    std::declval<const ThrowingCopy&>())));
-
-TEST(SpscRingBufferTest, ThrowingConstructionLeavesTailUnchanged) {
-    SpscRingBuffer<ThrowingCopy, 2> queue;
+TYPED_TEST(SpscRingBufferTest, ThrowingConstructionLeavesTailUnchanged) {
+    using Queue = QueueFor<TypeParam, ThrowingCopy, 2>;
+    static_assert(!noexcept(std::declval<Queue&>().try_push(std::declval<const ThrowingCopy&>())));
+    Queue queue;
     const ThrowingCopy first(1);
     const ThrowingCopy bad(2, true);
     const ThrowingCopy last(3);
@@ -233,10 +248,10 @@ TEST(SpscRingBufferTest, ThrowingConstructionLeavesTailUnchanged) {
     EXPECT_TRUE(queue.empty());
 }
 
-TEST(SpscRingBufferTest, TransfersEveryValueInOrderAcrossTwoThreads) {
+TYPED_TEST(SpscRingBufferTest, TransfersEveryValueInOrderAcrossTwoThreads) {
     constexpr std::size_t capacity = 256;
     constexpr int count = 100'000;
-    SpscRingBuffer<int, capacity> queue;
+    QueueFor<TypeParam, int, capacity> queue;
 
     std::thread producer([&] {
         for (int value = 0; value < count; ++value) {
@@ -263,6 +278,27 @@ TEST(SpscRingBufferTest, TransfersEveryValueInOrderAcrossTwoThreads) {
     int out = -1;
     EXPECT_FALSE(queue.try_pop(out));
     EXPECT_TRUE(queue.empty());
+}
+
+TEST(SpscPaddedLayoutTest, ReservesTwoIndependentCacheLines) {
+    using lowlat::detail::SpscPaddedIndex;
+    using lowlat::detail::SpscPaddedIndices;
+    constexpr auto line = lowlat::kCacheLine;
+    using OrdinaryQueue = lowlat::SpscRingBufferPadded<int, 1>;
+    using OverAlignedQueue = lowlat::SpscRingBufferPadded<OverAligned, 4>;
+    static_assert(alignof(OrdinaryQueue) >= line);
+    static_assert(alignof(OverAlignedQueue) >= alignof(OverAligned));
+    static_assert(sizeof(OrdinaryQueue) >= 2 * line + sizeof(int));
+    static_assert(sizeof(OverAlignedQueue) >= 2 * line + 4 * sizeof(OverAligned));
+
+    SpscPaddedIndices indices;
+    const auto head = reinterpret_cast<std::uintptr_t>(&indices.head.value);
+    const auto tail = reinterpret_cast<std::uintptr_t>(&indices.tail.value);
+    EXPECT_EQ(sizeof(SpscPaddedIndex), line);
+    EXPECT_EQ(sizeof(indices), 2 * line);
+    EXPECT_EQ(head % line, 0U);
+    EXPECT_EQ(tail % line, 0U);
+    EXPECT_EQ(tail - head, line);
 }
 
 }  // namespace
