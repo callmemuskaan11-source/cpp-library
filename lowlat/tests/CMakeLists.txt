@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 # Build the executable that runs the LowLat tests.
 add_executable(lowlat_tests
     test_smoke.cpp
@@ -5,16 +7,17 @@ add_executable(lowlat_tests
     test_timer.cpp
     test_histogram.cpp
     test_spsc.cpp
+    test_spsc_stress.cpp
 )
 
 # Use LowLat's compile settings and GoogleTest's test runner.
-target_link_libraries(lowlat_tests PRIVATE lowlat GTest::gtest_main)
+target_link_libraries(lowlat_tests PRIVATE lowlat GTest::gtest_main Threads::Threads)
 
 # Load CMake's GoogleTest integration.
 include(GoogleTest)
 
-# Discover individual GoogleTest cases and register them with CTest.
-gtest_discover_tests(lowlat_tests)
+# Bound each test process, including the multithreaded stress cases.
+gtest_discover_tests(lowlat_tests PROPERTIES TIMEOUT 120)
 
 # Keep global allocation replacements out of the main test executable.
 add_executable(lowlat_allocation_tests test_histogram_allocations.cpp)
