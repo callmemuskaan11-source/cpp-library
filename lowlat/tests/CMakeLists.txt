@@ -8,7 +8,10 @@ add_executable(lowlat_tests
     test_histogram.cpp
     test_spsc.cpp
     test_spsc_stress.cpp
+    test_mutex_ring_buffer.cpp
 )
+
+target_include_directories(lowlat_tests PRIVATE "${PROJECT_SOURCE_DIR}/benchmarks")
 
 # Use LowLat's compile settings and GoogleTest's test runner.
 target_link_libraries(lowlat_tests PRIVATE lowlat GTest::gtest_main Threads::Threads)
