@@ -1,0 +1,268 @@
+#include <lowlat/spsc_ring_buffer.hpp>
+
+#include <gtest/gtest.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+namespace {
+
+using lowlat::SpscRingBuffer;
+using IntQueue = SpscRingBuffer<int, 4>;
+
+static_assert(!std::is_copy_constructible_v<IntQueue>);
+static_assert(!std::is_copy_assignable_v<IntQueue>);
+static_assert(!std::is_move_constructible_v<IntQueue>);
+static_assert(!std::is_move_assignable_v<IntQueue>);
+static_assert(noexcept(std::declval<IntQueue&>().try_push(1)));
+static_assert(noexcept(std::declval<IntQueue&>().try_push(std::declval<const int&>())));
+static_assert(noexcept(std::declval<IntQueue&>().try_pop(std::declval<int&>())));
+
+TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
+    IntQueue queue;
+    int out = 42;
+    EXPECT_TRUE(queue.empty());
+    EXPECT_EQ(queue.size_approx(), 0U);
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out, 42);
+}
+
+TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
+    IntQueue queue;
+    const int value = 42;
+    ASSERT_TRUE(queue.try_push(value));
+    EXPECT_FALSE(queue.empty());
+    EXPECT_EQ(queue.size_approx(), 1U);
+
+    int out = 0;
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, value);
+    EXPECT_TRUE(queue.empty());
+}
+
+TEST(SpscRingBufferTest, UsesEverySlotAndPreservesFifoAcrossWraparound) {
+    IntQueue queue;
+    for (int round = 0; round < 100; ++round) {
+        const int first = round * 5;
+        for (int offset = 0; offset < 4; ++offset) {
+            ASSERT_TRUE(queue.try_push(first + offset));
+            EXPECT_EQ(queue.size_approx(), static_cast<std::size_t>(offset + 1));
+        }
+        EXPECT_FALSE(queue.try_push(-1));
+
+        int out = -1;
+        for (int offset = 0; offset < 3; ++offset) {
+            ASSERT_TRUE(queue.try_pop(out));
+            EXPECT_EQ(out, first + offset);
+        }
+        ASSERT_TRUE(queue.try_push(first + 4));
+        // Drain the two remaining entries before starting the next round.
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, first + 3);
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, first + 4);
+        EXPECT_TRUE(queue.empty());
+    }
+}
+
+TEST(SpscRingBufferTest, CapacityOneCanBeReused) {
+    SpscRingBuffer<int, 1> queue;
+    int out = -1;
+    for (int value = 0; value < 10; ++value) {
+        ASSERT_TRUE(queue.try_push(value));
+        EXPECT_EQ(queue.size_approx(), 1U);
+        EXPECT_FALSE(queue.try_push(-1));
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, value);
+        EXPECT_FALSE(queue.try_pop(out));
+        EXPECT_EQ(out, value);
+    }
+}
+
+TEST(SpscRingBufferTest, FailedPushPreservesMoveOnlyInput) {
+    SpscRingBuffer<std::unique_ptr<int>, 1> queue;
+    ASSERT_TRUE(queue.try_push(std::make_unique<int>(1)));
+
+    auto input = std::make_unique<int>(2);
+    auto* original = input.get();
+    EXPECT_FALSE(queue.try_push(std::move(input)));
+    EXPECT_EQ(input.get(), original);
+
+    std::unique_ptr<int> out;
+    ASSERT_TRUE(queue.try_pop(out));
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(*out, 1);
+    ASSERT_TRUE(queue.try_push(std::move(input)));
+    EXPECT_EQ(input, nullptr);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out.get(), original);
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out.get(), original);
+}
+
+TEST(SpscRingBufferTest, SupportsStringCopiesAndMoves) {
+    SpscRingBuffer<std::string, 2> queue;
+    const std::string first(128, 'a');
+    std::string second(128, 'b');
+    ASSERT_TRUE(queue.try_push(first));
+    ASSERT_TRUE(queue.try_push(std::move(second)));
+
+    std::string out;
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, first);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, std::string(128, 'b'));
+}
+
+struct LifetimeCounts {
+    int constructed = 0;
+    int destroyed = 0;
+};
+
+struct Tracked {
+    Tracked(LifetimeCounts& counts, int value) noexcept : counts(counts), value(value) {
+        ++counts.constructed;
+    }
+
+    Tracked(const Tracked& other) noexcept : Tracked(other.counts, other.value) {}
+
+    Tracked& operator=(Tracked&& other) noexcept {
+        value = other.value;
+        return *this;
+    }
+
+    ~Tracked() noexcept { ++counts.destroyed; }
+
+    LifetimeCounts& counts;
+    int value;
+};
+
+static_assert(!std::is_default_constructible_v<Tracked>);
+
+TEST(SpscRingBufferTest, DestroysPoppedAndRemainingElementsExactlyOnce) {
+    LifetimeCounts counts;
+    {
+        const Tracked input(counts, 42);
+        Tracked out(counts, 0);
+        {
+            SpscRingBuffer<Tracked, 2> queue;
+            EXPECT_EQ(counts.constructed, 2);
+            ASSERT_TRUE(queue.try_push(input));
+            ASSERT_TRUE(queue.try_push(input));
+            EXPECT_FALSE(queue.try_push(input));
+            EXPECT_EQ(counts.constructed, 4);
+            ASSERT_TRUE(queue.try_pop(out));
+            EXPECT_EQ(out.value, 42);
+            EXPECT_EQ(counts.destroyed, 1);
+            ASSERT_TRUE(queue.try_push(input));
+            EXPECT_EQ(counts.constructed, 5);
+        }
+        EXPECT_EQ(counts.destroyed, 3);
+    }
+    EXPECT_EQ(counts.constructed, 5);
+    EXPECT_EQ(counts.destroyed, 5);
+}
+
+struct alignas(128) OverAligned {
+    int value;
+    bool source_aligned = false;
+
+    OverAligned& operator=(OverAligned&& other) noexcept {
+        value = other.value;
+        source_aligned = reinterpret_cast<std::uintptr_t>(&other) % alignof(OverAligned) == 0;
+        return *this;
+    }
+
+    explicit OverAligned(int value) noexcept : value(value) {}
+    OverAligned(const OverAligned&) = default;
+};
+
+TEST(SpscRingBufferTest, AlignsEverySlotForOverAlignedElements) {
+    SpscRingBuffer<OverAligned, 4> queue;
+    for (int value = 0; value < 4; ++value) {
+        ASSERT_TRUE(queue.try_push(OverAligned{value}));
+    }
+    OverAligned out{-1};
+    for (int value = 0; value < 4; ++value) {
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out.value, value);
+        EXPECT_TRUE(out.source_aligned);
+    }
+}
+
+struct ThrowingCopy {
+    int value;
+    bool throw_on_copy;
+
+    explicit ThrowingCopy(int value, bool throw_on_copy = false) noexcept
+        : value(value), throw_on_copy(throw_on_copy) {}
+
+    ThrowingCopy(const ThrowingCopy& other) : ThrowingCopy(other.value, other.throw_on_copy) {
+        if (throw_on_copy) {
+            throw std::runtime_error("copy failed");
+        }
+    }
+
+    ThrowingCopy& operator=(ThrowingCopy&&) noexcept = default;
+};
+
+static_assert(!noexcept(std::declval<SpscRingBuffer<ThrowingCopy, 2>&>().try_push(
+    std::declval<const ThrowingCopy&>())));
+
+TEST(SpscRingBufferTest, ThrowingConstructionLeavesTailUnchanged) {
+    SpscRingBuffer<ThrowingCopy, 2> queue;
+    const ThrowingCopy first(1);
+    const ThrowingCopy bad(2, true);
+    const ThrowingCopy last(3);
+    ASSERT_TRUE(queue.try_push(first));
+    EXPECT_THROW(queue.try_push(bad), std::runtime_error);
+    EXPECT_EQ(queue.size_approx(), 1U);
+    ASSERT_TRUE(queue.try_push(last));
+
+    ThrowingCopy out(0);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out.value, 1);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out.value, 3);
+    EXPECT_TRUE(queue.empty());
+}
+
+TEST(SpscRingBufferTest, TransfersEveryValueInOrderAcrossTwoThreads) {
+    constexpr std::size_t capacity = 256;
+    constexpr int count = 100'000;
+    SpscRingBuffer<int, capacity> queue;
+
+    std::thread producer([&] {
+        for (int value = 0; value < count; ++value) {
+            while (!queue.try_push(value)) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    bool fifo = true;
+    bool size_bounded = true;
+    for (int expected = 0; expected < count; ++expected) {
+        int out = -1;
+        while (!queue.try_pop(out)) {
+            std::this_thread::yield();
+        }
+        fifo &= out == expected;
+        size_bounded &= queue.size_approx() <= capacity;
+    }
+
+    producer.join();
+    EXPECT_TRUE(fifo);
+    EXPECT_TRUE(size_bounded);
+    int out = -1;
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_TRUE(queue.empty());
+}
+
+}  // namespace

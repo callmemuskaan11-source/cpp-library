@@ -4,6 +4,7 @@ add_executable(lowlat_tests
     test_common.cpp
     test_timer.cpp
     test_histogram.cpp
+    test_spsc.cpp
 )
 
 # Use LowLat's compile settings and GoogleTest's test runner.
