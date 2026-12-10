@@ -1,0 +1,103 @@
+name: ThreadSanitizer
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      compiler:
+        description: Compiler for this run
+        type: choice
+        options:
+          - clang-18
+          - gcc-14
+        default: clang-18
+
+permissions:
+  contents: read
+
+jobs:
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CC: ${{ inputs.compiler == 'gcc-14' && 'gcc-14' || 'clang-18' }}
+      CXX: ${{ inputs.compiler == 'gcc-14' && 'g++-14' || 'clang++-18' }}
+      TSAN_OPTIONS: halt_on_error=1:exitcode=66
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Print runner and toolchain details
+        run: |
+          mkdir -p tsan-logs
+          {
+            printf 'Runner: %s (%s/%s)\n' "$RUNNER_ENVIRONMENT" "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'Image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            cat /etc/os-release
+            uname -a
+            "$CXX" --version
+            cmake --version
+          } 2>&1 | tee tsan-logs/environment.log
+
+      - name: Verify standalone TSan runtime startup
+        run: |
+          cat > tsan-logs/smoke.cpp <<'CPP'
+          #include <cstdio>
+
+          int main() {
+              std::puts("ThreadSanitizer smoke test reached main");
+          }
+          CPP
+          {
+            "$CXX" -std=c++17 -g -fsanitize=thread -fno-omit-frame-pointer \
+              tsan-logs/smoke.cpp -o "$RUNNER_TEMP/lowlat-tsan-smoke"
+            "$RUNNER_TEMP/lowlat-tsan-smoke"
+          } 2>&1 | tee tsan-logs/smoke.log
+
+      - name: Configure LowLat
+        run: |
+          cmake -S lowlat -B build-tsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DLOWLAT_SANITIZE=thread \
+            -DLOWLAT_BUILD_BENCHMARKS=OFF \
+            -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST \
+            2>&1 | tee tsan-logs/configure.log
+
+      - name: Build the complete test suite
+        run: cmake --build build-tsan --parallel 2 2>&1 | tee tsan-logs/build.log
+
+      - name: Run and verify all 132 tests
+        run: |
+          ctest --test-dir build-tsan --output-on-failure --no-tests=error \
+            --output-junit "$PWD/tsan-logs/ctest.xml" \
+            2>&1 | tee tsan-logs/ctest.log
+
+          python3 - <<'PY' 2>&1 | tee tsan-logs/verification.log
+          import xml.etree.ElementTree as ET
+
+          cases = list(ET.parse("tsan-logs/ctest.xml").iter("testcase"))
+          if len(cases) != 132 or any(
+              case.find(tag) is not None
+              for case in cases
+              for tag in ("failure", "error", "skipped")
+          ):
+              raise SystemExit(f"Expected 132 passing tests with no skips; found {len(cases)} records")
+          print("Verified all 132 tests passed under ThreadSanitizer.")
+          PY
+
+      - name: Upload TSan logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-logs-${{ env.CC }}
+          path: |
+            tsan-logs/
+            build-tsan/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
