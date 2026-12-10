@@ -16,32 +16,40 @@ namespace {
 template <typename T>
 class SpscRingBufferTest : public testing::Test {};
 
-using IntegerQueues = testing::Types<lowlat::SpscRingBuffer<int, 4>,
-                                     lowlat::SpscRingBufferPadded<int, 4>>;
+template <template <typename, std::size_t> class Implementation>
+struct QueueVersion {
+    template <typename T, std::size_t N>
+    using Queue = Implementation<T, N>;
+};
+
+using Baseline = QueueVersion<lowlat::SpscRingBuffer>;
+using Padded = QueueVersion<lowlat::SpscRingBufferPadded>;
+using Cached = QueueVersion<lowlat::SpscRingBufferCached>;
+using QueueVersions = testing::Types<Baseline, Padded, Cached>;
 
 struct QueueVersionNames {
-    template <typename Queue>
-    static std::string GetName(int) {
-        return std::is_same_v<Queue, lowlat::SpscRingBuffer<int, 4>> ? "V1" : "V2";
+    template <typename Version>
+    static std::string GetName(int index) {
+        return "V" + std::to_string(index + 1);
     }
 };
 
-TYPED_TEST_SUITE(SpscRingBufferTest, IntegerQueues, QueueVersionNames);
+TYPED_TEST_SUITE(SpscRingBufferTest, QueueVersions, QueueVersionNames);
 
-template <typename Prototype, typename T, std::size_t N>
-using QueueFor = std::conditional_t<std::is_same_v<Prototype, lowlat::SpscRingBuffer<int, 4>>,
-                                    lowlat::SpscRingBuffer<T, N>, lowlat::SpscRingBufferPadded<T, N>>;
+template <typename Version, typename T, std::size_t N>
+using QueueFor = typename Version::template Queue<T, N>;
 
 TYPED_TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
-    static_assert(!std::is_copy_constructible_v<TypeParam>);
-    static_assert(!std::is_copy_assignable_v<TypeParam>);
-    static_assert(!std::is_move_constructible_v<TypeParam>);
-    static_assert(!std::is_move_assignable_v<TypeParam>);
-    static_assert(noexcept(std::declval<TypeParam&>().try_push(1)));
-    static_assert(noexcept(std::declval<TypeParam&>().try_push(std::declval<const int&>())));
-    static_assert(noexcept(std::declval<TypeParam&>().try_pop(std::declval<int&>())));
+    using Queue = QueueFor<TypeParam, int, 4>;
+    static_assert(!std::is_copy_constructible_v<Queue>);
+    static_assert(!std::is_copy_assignable_v<Queue>);
+    static_assert(!std::is_move_constructible_v<Queue>);
+    static_assert(!std::is_move_assignable_v<Queue>);
+    static_assert(noexcept(std::declval<Queue&>().try_push(1)));
+    static_assert(noexcept(std::declval<Queue&>().try_push(std::declval<const int&>())));
+    static_assert(noexcept(std::declval<Queue&>().try_pop(std::declval<int&>())));
 
-    TypeParam queue;
+    QueueFor<TypeParam, int, 4> queue;
     int out = 42;
     EXPECT_TRUE(queue.empty());
     EXPECT_EQ(queue.size_approx(), 0U);
@@ -50,7 +58,7 @@ TYPED_TEST(SpscRingBufferTest, StartsEmptyAndFailedPopPreservesOutput) {
 }
 
 TYPED_TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
-    TypeParam queue;
+    QueueFor<TypeParam, int, 4> queue;
     const int value = 42;
     ASSERT_TRUE(queue.try_push(value));
     EXPECT_FALSE(queue.empty());
@@ -63,7 +71,7 @@ TYPED_TEST(SpscRingBufferTest, PushesAndPopsOneElement) {
 }
 
 TYPED_TEST(SpscRingBufferTest, UsesEverySlotAndPreservesFifoAcrossWraparound) {
-    TypeParam queue;
+    QueueFor<TypeParam, int, 4> queue;
     for (int round = 0; round < 100; ++round) {
         const int first = round * 5;
         for (int offset = 0; offset < 4; ++offset) {
@@ -299,6 +307,99 @@ TEST(SpscPaddedLayoutTest, ReservesTwoIndependentCacheLines) {
     EXPECT_EQ(head % line, 0U);
     EXPECT_EQ(tail % line, 0U);
     EXPECT_EQ(tail - head, line);
+}
+
+TEST(SpscCachedTest, ReusesCapacityFromARefreshedHead) {
+    lowlat::SpscRingBufferCached<int, 4> queue;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(queue.try_push(i));
+    }
+    EXPECT_FALSE(queue.try_push(-1));
+
+    int out = -1;
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 0);
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out, 1);
+
+    // The next push must observe the released slots. The following push can
+    // reuse the same observation, with no intervening consumer operation.
+    ASSERT_TRUE(queue.try_push(4));
+    ASSERT_TRUE(queue.try_push(5));
+    EXPECT_FALSE(queue.try_push(-1));
+    for (int expected = 2; expected <= 5; ++expected) {
+        ASSERT_TRUE(queue.try_pop(out));
+        EXPECT_EQ(out, expected);
+    }
+    EXPECT_TRUE(queue.empty());
+}
+
+TEST(SpscCachedTest, DrainsPublishedBatchesAcrossRepeatedFullAndEmptyTransitions) {
+    lowlat::SpscRingBufferCached<int, 4> queue;
+    int out = -1;
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out, -1);
+    for (int first = 0; first < 400; first += 4) {
+        for (int i = first; i < first + 4; ++i) {
+            ASSERT_TRUE(queue.try_push(i));
+        }
+        EXPECT_FALSE(queue.try_push(-1));
+
+        // The first pop must observe the new tail. The rest of the batch is
+        // already covered by that observation without any further publication.
+        for (int expected = first; expected < first + 4; ++expected) {
+            ASSERT_TRUE(queue.try_pop(out));
+            EXPECT_EQ(out, expected);
+        }
+        EXPECT_FALSE(queue.try_pop(out));
+        EXPECT_EQ(out, first + 3);
+        EXPECT_TRUE(queue.empty());
+    }
+}
+
+TEST(SpscCachedTest, ThrowingConstructionCanBeRetriedAfterHeadRefresh) {
+    lowlat::SpscRingBufferCached<ThrowingCopy, 1> queue;
+    const ThrowingCopy first(1);
+    const ThrowingCopy bad(2, true);
+    const ThrowingCopy last(3);
+    ThrowingCopy out(0);
+
+    ASSERT_TRUE(queue.try_push(first));
+    EXPECT_FALSE(queue.try_push(bad));
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out.value, 1);
+
+    // The cached head still reports full. Refreshing it permits construction,
+    // but the exception must leave the published tail and output untouched.
+    EXPECT_THROW(queue.try_push(bad), std::runtime_error);
+    EXPECT_EQ(queue.size_approx(), 0U);
+    EXPECT_FALSE(queue.try_pop(out));
+    EXPECT_EQ(out.value, 1);
+    ASSERT_TRUE(queue.try_push(last));
+    ASSERT_TRUE(queue.try_pop(out));
+    EXPECT_EQ(out.value, 3);
+    EXPECT_TRUE(queue.empty());
+}
+
+TEST(SpscCachedTest, ReservesOneRegionForEachWorkersIndices) {
+    using lowlat::detail::SpscCachedConsumerIndices;
+    using lowlat::detail::SpscCachedProducerIndices;
+    using Queue = lowlat::SpscRingBufferCached<OverAligned, 4>;
+    constexpr auto line = lowlat::kCacheLine;
+    static_assert(alignof(Queue) >= alignof(OverAligned));
+    static_assert(sizeof(Queue) >= 2 * line + 4 * sizeof(OverAligned));
+
+    SpscCachedConsumerIndices consumer;
+    SpscCachedProducerIndices producer;
+    const auto head = reinterpret_cast<std::uintptr_t>(&consumer.head_);
+    const auto cached_tail = reinterpret_cast<std::uintptr_t>(&consumer.cached_tail_);
+    const auto tail = reinterpret_cast<std::uintptr_t>(&producer.tail_);
+    const auto cached_head = reinterpret_cast<std::uintptr_t>(&producer.cached_head_);
+    EXPECT_EQ(head % line, 0U);
+    EXPECT_EQ(tail % line, 0U);
+    EXPECT_EQ(head / line, cached_tail / line);
+    EXPECT_EQ(tail / line, cached_head / line);
+    EXPECT_NE(head / line, tail / line);
 }
 
 }  // namespace

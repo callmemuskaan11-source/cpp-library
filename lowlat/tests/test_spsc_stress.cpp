@@ -13,7 +13,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <type_traits>
 #include <utility>
 
 namespace {
@@ -32,15 +31,16 @@ struct QueueVersion {
 
 using Baseline = QueueVersion<lowlat::SpscRingBuffer>;
 using Padded = QueueVersion<lowlat::SpscRingBufferPadded>;
-using QueueVersions = testing::Types<Baseline, Padded>;
+using Cached = QueueVersion<lowlat::SpscRingBufferCached>;
+using QueueVersions = testing::Types<Baseline, Padded, Cached>;
 
 template <typename Version>
 class SpscStressTest : public testing::Test {};
 
 struct QueueVersionNames {
     template <typename Version>
-    static std::string GetName(int) {
-        return std::is_same_v<Version, Baseline> ? "V1" : "V2";
+    static std::string GetName(int index) {
+        return "V" + std::to_string(index + 1);
     }
 };
 
@@ -347,6 +347,36 @@ TEST(SpscStressTest, ModelsUnsignedRolloverWithEightBitCounters) {
                 ASSERT_EQ(difference == capacity, occupancy == capacity);
                 ASSERT_EQ(head & (capacity - 1), logical_head % capacity);
                 ASSERT_EQ(tail & (capacity - 1), logical_tail % capacity);
+            }
+        }
+    }
+}
+
+TEST(SpscStressTest, ModelsCachedBoundariesAcrossEightBitRollover) {
+    using Counter = std::uint8_t;
+    constexpr unsigned modulus = 256;
+    for (unsigned capacity = 1; capacity < modulus; capacity *= 2) {
+        // Start at a full counter epoch so cached heads can lag behind wrap.
+        for (unsigned head = modulus; head < 2 * modulus; ++head) {
+            for (unsigned live = 0; live <= capacity; ++live) {
+                const unsigned tail = head + live;
+                // The producer can advance at most capacity past its last
+                // observed head. The consumer can advance at most to its
+                // last observed tail.
+                for (unsigned lag = 0; lag <= capacity - live; ++lag) {
+                    const unsigned cached_head = head - lag;
+                    const auto used = static_cast<Counter>(
+                        static_cast<Counter>(tail) - static_cast<Counter>(cached_head));
+                    ASSERT_EQ(used, live + lag);
+                    ASSERT_TRUE(used == capacity || live < capacity);
+                }
+                for (unsigned seen = 0; seen <= live; ++seen) {
+                    const unsigned cached_tail = head + seen;
+                    const bool appears_empty =
+                        static_cast<Counter>(head) == static_cast<Counter>(cached_tail);
+                    ASSERT_EQ(appears_empty, seen == 0);
+                    ASSERT_TRUE(appears_empty || live > 0);
+                }
             }
         }
     }
