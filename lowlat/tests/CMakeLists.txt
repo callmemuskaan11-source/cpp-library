@@ -10,6 +10,7 @@ add_executable(lowlat_tests
     test_spsc_stress.cpp
     test_mutex_ring_buffer.cpp
     test_pool.cpp
+    test_logger.cpp
 )
 
 target_include_directories(lowlat_tests PRIVATE "${PROJECT_SOURCE_DIR}/benchmarks")
