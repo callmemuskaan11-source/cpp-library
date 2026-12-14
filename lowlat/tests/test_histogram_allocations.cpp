@@ -1,15 +1,25 @@
+#include <lowlat/async_logger.hpp>
 #include <lowlat/latency_histogram.hpp>
 #include <lowlat/memory_pool.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <new>
+#include <string>
+#include <string_view>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -495,4 +505,437 @@ TEST(MemoryPoolAllocationTest, ObservesOnlyElementOwnedAllocationAndRelease) {
     EXPECT_EQ(pool.available(), 1u);
     expect_requests("element-owned allocation", construction, 1, 0);
     expect_requests("element-owned release", destruction, 0, 1);
+}
+
+namespace {
+
+using lowlat::AsyncLogger;
+using lowlat::LogLevel;
+using lowlat::LogSubmission;
+using Clock = std::chrono::steady_clock;
+
+class AllocationLogDirectory {
+public:
+    AllocationLogDirectory() {
+        const auto base = std::filesystem::temp_directory_path();
+        const auto tick = std::to_string(lowlat::Timer::now_ns());
+        for (unsigned i = 0; i < 128; ++i) {
+            auto path = base / ("lowlat-alloc-" + tick + "-" + std::to_string(i));
+            if (std::filesystem::create_directory(path)) {
+                directory = std::move(path);
+                return;
+            }
+        }
+        throw std::runtime_error("Cannot reserve an allocation-test directory");
+    }
+
+    ~AllocationLogDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    }
+
+    std::filesystem::path directory;
+};
+
+void ordinary_control() {
+    void* (*volatile alloc)(std::size_t) = &::operator new;
+    void (*volatile release)(void*) noexcept = &::operator delete;
+    release(alloc(37));
+}
+
+void aligned_control() {
+    void* (*volatile alloc)(std::size_t, std::align_val_t) = &::operator new;
+    void (*volatile release)(void*, std::align_val_t) noexcept = &::operator delete;
+    release(alloc(128, std::align_val_t{128}), std::align_val_t{128});
+}
+
+struct LoggerCounts {
+    bool prepared = false;
+    std::size_t accepted = 0;
+    std::size_t full = 0;
+    std::size_t other = 0;
+    Requests before;
+    Requests workload;
+    Requests after;
+};
+
+LoggerCounts measured_submissions(AsyncLogger<>& logger, unsigned producer, std::size_t target,
+                                  bool prepared) {
+    LoggerCounts result;
+    result.prepared = prepared;
+    result.before = measure_requests(ordinary_control);
+    // Check the test deadline and back off outside each tracked logger call.
+    const auto deadline = Clock::now() + std::chrono::seconds(90);
+    while (result.prepared && result.accepted < target && Clock::now() < deadline) {
+        LogSubmission submission;
+        {
+            const TrackingScope tracking(result.workload);
+            submission = logger.log_result(LogLevel::Info, "{} {} {} {}", producer,
+                                           result.accepted, result.accepted * 31 + producer * 17,
+                                           result.accepted % 2 == 0);
+        }
+        if (submission == LogSubmission::Accepted) {
+            ++result.accepted;
+        } else if (submission == LogSubmission::Full) {
+            ++result.full;
+            std::this_thread::sleep_for(std::chrono::microseconds(10));
+        } else {
+            ++result.other;
+            break;
+        }
+    }
+    result.after = measure_requests(aligned_control);
+    return result;
+}
+
+std::string_view record_body(std::string_view line) {
+    const auto end = line.find("] [");
+    return end == std::string_view::npos ? std::string_view{} : line.substr(end + 2);
+}
+
+bool read_number(std::string_view& text, std::size_t& value) {
+    const auto space = text.find(' ');
+    if (space == std::string_view::npos) {
+        return false;
+    }
+    const auto end = text.data() + space;
+    const auto result = std::from_chars(text.data(), end, value);
+    text.remove_prefix(space + 1);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+template <std::size_t Producers>
+void verify_workload(const std::filesystem::path& file, const AsyncLogger<>& logger,
+                     const std::array<LoggerCounts, Producers>& counts, std::size_t target) {
+    std::size_t full = 0;
+    std::size_t accepted = 0;
+    std::size_t other = 0;
+    for (std::size_t i = 0; i < Producers; ++i) {
+        const auto& count = counts[i];
+        SCOPED_TRACE(i);
+        std::printf("producer=%zu attempts=%zu accepted=%zu full=%zu other=%zu\n", i,
+                    count.accepted + count.full + count.other, count.accepted, count.full,
+                    count.other);
+        EXPECT_TRUE(count.prepared);
+        EXPECT_EQ(count.accepted, target);
+        EXPECT_EQ(count.other, 0u);
+        expect_requests("ordinary before", count.before, 1, 1);
+        expect_requests("submissions", count.workload);
+        expect_requests("aligned after", count.after, 1, 1);
+        full += count.full;
+        accepted += count.accepted;
+        other += count.other;
+    }
+    EXPECT_EQ(logger.registered_producers(), Producers);
+    EXPECT_EQ(logger.dropped_count(), full);
+    std::printf("total attempts=%zu accepted=%zu full=%zu other=%zu\n", accepted + full + other,
+                accepted, full, other);
+
+    std::ifstream input(file);
+    ASSERT_TRUE(input.is_open());
+    std::array<std::size_t, Producers> next{};
+    std::string line;
+    while (std::getline(input, line)) {
+        auto body = record_body(line);
+        ASSERT_EQ(body.substr(0, 7), "[INFO] ");
+        body.remove_prefix(7);
+        std::size_t producer = 0;
+        std::size_t sequence = 0;
+        std::size_t payload = 0;
+        ASSERT_TRUE(read_number(body, producer));
+        ASSERT_TRUE(read_number(body, sequence));
+        ASSERT_TRUE(read_number(body, payload));
+        ASSERT_LT(producer, Producers);
+        ASSERT_LT(sequence, target);
+        ASSERT_EQ(sequence, next[producer]++);
+        ASSERT_EQ(payload, sequence * 31 + producer * 17);
+        ASSERT_EQ(body, sequence % 2 == 0 ? "true" : "false");
+    }
+    EXPECT_TRUE(input.eof());
+    EXPECT_FALSE(input.bad());
+    for (auto seen : next) {
+        EXPECT_EQ(seen, target);
+    }
+}
+
+void expect_bodies(const std::filesystem::path& file,
+                   std::initializer_list<std::string_view> expected) {
+    std::ifstream input(file);
+    ASSERT_TRUE(input.is_open());
+    std::string line;
+    for (auto body : expected) {
+        ASSERT_TRUE(std::getline(input, line));
+        EXPECT_EQ(record_body(line), body);
+    }
+    EXPECT_FALSE(std::getline(input, line));
+    EXPECT_TRUE(input.eof());
+    EXPECT_FALSE(input.bad());
+}
+
+struct PausedAllocationConsumer {
+    static inline std::atomic<bool> paused{false};
+    static inline std::atomic<bool> resume{false};
+
+    static void at(lowlat::detail::LoggerTestPoint point) noexcept {
+        if (point == lowlat::detail::LoggerTestPoint::BeforeVisit) {
+            paused.store(true, std::memory_order_release);
+            while (!resume.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+    }
+
+    ~PausedAllocationConsumer() { resume.store(true, std::memory_order_release); }
+};
+
+void expect_rejected(AsyncLogger<>& logger, LogSubmission expected) {
+    const auto registered = logger.registered_producers();
+    const auto full = logger.dropped_count();
+    constexpr std::size_t attempts = 100'000;
+    std::size_t matches = 0;
+    const auto requests = measure_requests([&] {
+        for (std::size_t i = 0; i < attempts; ++i) {
+            matches += logger.log_result(LogLevel::Info, "rejected {}", i) == expected;
+        }
+    });
+    expect_requests("lifecycle rejections", requests);
+    std::printf("lifecycle attempts=%zu matching=%zu\n", attempts, matches);
+    EXPECT_EQ(matches, attempts);
+    EXPECT_EQ(logger.registered_producers(), registered);
+    EXPECT_EQ(logger.dropped_count(), full);
+}
+
+}  // namespace
+
+TEST(AsyncLoggerAllocationTest, SeparatesColdRegistrationFromRepeatedPreparation) {
+    const AllocationLogDirectory output;
+    const auto explicit_file = output.directory / "explicit";
+    const auto automatic_file = output.directory / "automatic";
+    AsyncLogger<> explicit_logger(explicit_file);
+    AsyncLogger<> automatic_logger(automatic_file);
+    bool prepared = false;
+    bool logged = false;
+    const auto explicit_requests = measure_requests([&] { prepared = explicit_logger.prepare_producer(); });
+    const auto automatic_requests =
+        measure_requests([&] { logged = automatic_logger.log(LogLevel::Info, "automatic"); });
+    bool reused = true;
+    const auto repeated = measure_requests([&] {
+        for (unsigned i = 0; i < 1000; ++i) {
+            reused &= explicit_logger.prepare_producer();
+            reused &= automatic_logger.prepare_producer();
+        }
+    });
+    std::printf("explicit cold: allocations=%zu deallocations=%zu\n",
+                explicit_requests.allocations, explicit_requests.deallocations);
+    std::printf("automatic cold: allocations=%zu deallocations=%zu\n",
+                automatic_requests.allocations, automatic_requests.deallocations);
+    EXPECT_TRUE(prepared);
+    EXPECT_TRUE(logged);
+    EXPECT_TRUE(reused);
+    EXPECT_GT(explicit_requests.allocations, 0u);
+    EXPECT_GT(automatic_requests.allocations, 0u);
+    expect_requests("2000 repeated preparations", repeated);
+    EXPECT_EQ(explicit_logger.registered_producers(), 1u);
+    EXPECT_EQ(automatic_logger.registered_producers(), 1u);
+    EXPECT_TRUE(explicit_logger.log(LogLevel::Info, "explicit"));
+    explicit_logger.stop();
+    automatic_logger.stop();
+    expect_bodies(explicit_file, {"[INFO] explicit"});
+    expect_bodies(automatic_file, {"[INFO] automatic"});
+}
+
+TEST(AsyncLoggerAllocationTest, SubmitsOneMillionRecordsWithoutRequests) {
+    const AllocationLogDirectory output;
+    const auto file = output.directory / "million";
+    AsyncLogger<> logger(file);
+    constexpr std::size_t target = 1'000'000;
+    const bool prepared = logger.prepare_producer();
+    const std::array<LoggerCounts, 1> counts{measured_submissions(logger, 0, target, prepared)};
+    logger.stop();
+    verify_workload(file, logger, counts, target);
+}
+
+TEST(AsyncLoggerAllocationTest, TracksFourProducersIndependently) {
+    const AllocationLogDirectory output;
+    const auto file = output.directory / "four";
+    AsyncLogger<> logger(file);
+    constexpr std::size_t target = 100'000;
+    std::array<std::promise<void>, 4> ready;
+    std::promise<void> begin;
+    const auto start = begin.get_future().share();
+    std::array<std::future<LoggerCounts>, 4> producers;
+    try {
+        for (unsigned i = 0; i < producers.size(); ++i) {
+            producers[i] = std::async(std::launch::async, [&, i] {
+                bool prepared = false;
+                try {
+                    prepared = logger.prepare_producer();
+                    ready[i].set_value();
+                } catch (...) {
+                    ready[i].set_exception(std::current_exception());
+                    throw;
+                }
+                start.wait();
+                return measured_submissions(logger, i, target, prepared);
+            });
+        }
+    } catch (...) {
+        begin.set_value();
+        throw;
+    }
+    for (auto& producer : ready) {
+        producer.get_future().wait();
+    }
+    begin.set_value();
+    std::array<LoggerCounts, 4> counts{};
+    for (unsigned i = 0; i < producers.size(); ++i) {
+        counts[i] = producers[i].get();
+    }
+    logger.stop();
+    verify_workload(file, logger, counts, target);
+}
+
+TEST(AsyncLoggerAllocationTest, RejectsFullQueueWithoutRequestsAndRecovers) {
+    const AllocationLogDirectory output;
+    const auto file = output.directory / "full";
+    PausedAllocationConsumer::paused.store(false, std::memory_order_relaxed);
+    PausedAllocationConsumer::resume.store(false, std::memory_order_relaxed);
+    AsyncLogger<2, PausedAllocationConsumer> logger(file);
+    const PausedAllocationConsumer release_on_exit;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (!PausedAllocationConsumer::paused.load(std::memory_order_acquire) &&
+           Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(PausedAllocationConsumer::paused.load(std::memory_order_acquire));
+    ASSERT_TRUE(logger.prepare_producer());
+    ASSERT_TRUE(logger.log(LogLevel::Info, "first"));
+    ASSERT_TRUE(logger.log(LogLevel::Info, "second"));
+    constexpr unsigned attempts = 100'000;
+    unsigned full = 0;
+    const auto requests = measure_requests([&] {
+        for (unsigned i = 0; i < attempts; ++i) {
+            full += logger.log_result(LogLevel::Info, "discard {}", i) == LogSubmission::Full;
+        }
+    });
+    expect_requests("full rejections", requests);
+    std::printf("full attempts=%u rejected=%u\n", attempts, full);
+    EXPECT_EQ(full, attempts);
+    EXPECT_EQ(logger.dropped_count(), attempts);
+    PausedAllocationConsumer::resume.store(true, std::memory_order_release);
+    logger.flush();
+    bool recovered = false;
+    expect_requests("recovery", measure_requests([&] { recovered = logger.log(LogLevel::Info, "recovered"); }));
+    EXPECT_TRUE(recovered);
+    logger.stop();
+    EXPECT_EQ(logger.dropped_count(), attempts);
+    expect_bodies(file, {"[INFO] first", "[INFO] second", "[INFO] recovered"});
+}
+
+TEST(AsyncLoggerAllocationTest, CapturesMacroArgumentsWithoutRequests) {
+    const AllocationLogDirectory output;
+    const auto file = output.directory / "macros";
+    AsyncLogger<> logger(file);
+    ASSERT_TRUE(logger.prepare_producer());
+    unsigned accepted = 0;
+    const auto requests = measure_requests([&] {
+        accepted += LOG_DEBUG(logger, "zero");
+        accepted += LOG_INFO(logger, "signed {}", -7);
+        accepted += LOG_WARN(logger, "{} {}", 42u, true);
+        accepted += LOG_ERROR(logger, "{} {} {}", 1.5f, 2.25, false);
+        accepted += LOG_INFO(logger, "{{}} {} {} {} {}", -9, 17u, true, 0.5);
+    });
+    expect_requests("five macro calls", requests);
+    EXPECT_EQ(accepted, 5u);
+    logger.stop();
+    expect_bodies(file, {"[DEBUG] zero", "[INFO] signed -7", "[WARN] 42 true",
+                         "[ERROR] 1.5 2.25 false", "[INFO] {} -9 17 true 0.5"});
+}
+
+TEST(AsyncLoggerAllocationTest, AlternatesCachedLoggersWithoutRequests) {
+    const AllocationLogDirectory output;
+    const auto first_file = output.directory / "first";
+    const auto second_file = output.directory / "second";
+    AsyncLogger<> first(first_file);
+    AsyncLogger<> second(second_file);
+    ASSERT_TRUE(first.prepare_producer());
+    ASSERT_TRUE(second.prepare_producer());
+    unsigned accepted = 0;
+    const auto requests = measure_requests([&] {
+        for (unsigned i = 0; i < 1024; ++i) {
+            accepted += first.log(LogLevel::Info, "first {}", i);
+            accepted += second.log(LogLevel::Info, "second {}", i);
+        }
+    });
+    expect_requests("2048 alternating submissions", requests);
+    EXPECT_EQ(accepted, 2048u);
+    EXPECT_EQ(first.registered_producers(), 1u);
+    EXPECT_EQ(second.registered_producers(), 1u);
+    first.stop();
+    second.stop();
+    EXPECT_EQ(first.dropped_count(), 0u);
+    EXPECT_EQ(second.dropped_count(), 0u);
+    for (const auto* label : {"first", "second"}) {
+        std::ifstream input(output.directory / label);
+        ASSERT_TRUE(input.is_open());
+        std::string line;
+        for (unsigned i = 0; i < 1024; ++i) {
+            ASSERT_TRUE(std::getline(input, line));
+            ASSERT_EQ(record_body(line), std::string("[INFO] ") + label + " " + std::to_string(i));
+        }
+        EXPECT_FALSE(std::getline(input, line));
+        EXPECT_TRUE(input.eof());
+        EXPECT_FALSE(input.bad());
+    }
+}
+
+TEST(AsyncLoggerAllocationTest, RejectsStoppedLoggerWithoutRequests) {
+    const AllocationLogDirectory output;
+    AsyncLogger<> logger(output.directory / "stopped");
+    ASSERT_TRUE(logger.prepare_producer());
+    logger.stop();
+    expect_rejected(logger, LogSubmission::Stopped);
+    auto unregistered = std::async(std::launch::async, [&] { expect_rejected(logger, LogSubmission::Stopped); });
+    unregistered.get();
+    EXPECT_EQ(logger.registered_producers(), 1u);
+}
+
+#if defined(__linux__)
+TEST(AsyncLoggerAllocationTest, RejectsFailedLoggerWithoutRequests) {
+    ASSERT_TRUE(std::filesystem::exists("/dev/full"));
+    AsyncLogger<> logger("/dev/full");
+    ASSERT_TRUE(logger.prepare_producer());
+    ASSERT_TRUE(logger.log(LogLevel::Info, "trigger output failure"));
+    ASSERT_THROW(logger.stop(), std::ios_base::failure);
+    expect_rejected(logger, LogSubmission::Failed);
+}
+#endif
+
+TEST(AsyncLoggerAllocationTest, RestoresNestedTrackingAndIsolatesThreads) {
+    std::atomic<bool> begin{false};
+    std::atomic<bool> finished{false};
+    auto worker = std::async(std::launch::async, [&] {
+        while (!begin.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const auto tracked = measure_requests(aligned_control);
+        ordinary_control();
+        finished.store(true, std::memory_order_release);
+        return tracked;
+    });
+    Requests inner;
+    const auto outer = measure_requests([&] {
+        ordinary_control();
+        inner = measure_requests(aligned_control);
+        begin.store(true, std::memory_order_release);
+        while (!finished.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        ordinary_control();
+    });
+    ordinary_control();
+    expect_requests("restored outer tracker", outer, 2, 2);
+    expect_requests("nested tracker", inner, 1, 1);
+    expect_requests("other thread tracker", worker.get(), 1, 1);
+    EXPECT_EQ(active_requests, nullptr);
 }

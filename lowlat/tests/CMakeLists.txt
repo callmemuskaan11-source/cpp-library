@@ -31,6 +31,7 @@ if(LOWLAT_SANITIZE STREQUAL "thread" AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|
     message(STATUS "Excluding lowlat_allocation_tests: global new/delete replacements conflict with Clang ThreadSanitizer")
 else()
     add_executable(lowlat_allocation_tests test_histogram_allocations.cpp)
-    target_link_libraries(lowlat_allocation_tests PRIVATE lowlat GTest::gtest_main)
-    gtest_discover_tests(lowlat_allocation_tests)
+    target_link_libraries(lowlat_allocation_tests PRIVATE lowlat GTest::gtest_main Threads::Threads)
+    # Bound the 90-second logger submission deadline, drain, and output checks.
+    gtest_discover_tests(lowlat_allocation_tests PROPERTIES TIMEOUT 120)
 endif()
