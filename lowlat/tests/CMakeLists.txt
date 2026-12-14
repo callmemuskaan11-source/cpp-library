@@ -21,7 +21,9 @@ target_link_libraries(lowlat_tests PRIVATE lowlat GTest::gtest_main Threads::Thr
 # Load CMake's GoogleTest integration.
 include(GoogleTest)
 
-# Bound each test process, including the multithreaded stress cases.
+# Bound each test process, including logger lifecycle and stress cases.
+# Allow time for the million-record test's 90-second submission deadline,
+# followed by joining, draining, and streaming validation under sanitizers.
 gtest_discover_tests(lowlat_tests PROPERTIES TIMEOUT 120)
 
 # Keep global allocation replacements out of the main test executable.
