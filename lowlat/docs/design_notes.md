@@ -34,7 +34,8 @@ attempt failed with the expected unsupported-value diagnostic.
 |---|---|---|
 | Release, sanitizers disabled | Passed. No sanitizer flags in test commands. | 2/2 passed. |
 | Debug, ASan+UBSan | Passed. Combined sanitizer flag confirmed at compile and link time. | 2/2 passed outside the sandbox with leak checking enabled. The earlier sandbox run hit a LeakSanitizer fatal error with a ptrace hint. |
-| Debug, TSan | Passed. Thread sanitizer flag confirmed at compile and link time. | Blocked. Discovery stopped before either test body ran. |
+| Debug, GCC TSan on WSL2 (original Stage 0 run) | Passed. Thread sanitizer flag confirmed at compile and link time. | Runtime initialization failed before discovery could finish. |
+| Debug, Clang TSan on GitHub Actions (Stage 3 follow-up) | PASS. Standalone runtime smoke test, instrumented build, and link succeeded. | 129/129 passed. See [Stage 3 verification](#threadsanitizer-verification). |
 
 Both passing runs executed `SmokeTest.Addition` and
 `CommonTest.CacheLineSizeIs64Bytes`.
@@ -48,11 +49,11 @@ and exited with code 66. The LowLat retry failed during discovery with
 `FATAL: ThreadSanitizer: unexpected memory mapping 0x60d11b4da000-0x60d11b4e3000`.
 The test executable returned 66 and CTest returned 8.
 
-The standalone reproduction establishes that the installed TSan runtime fails
-on this host independently of LowLat and GoogleTest. The runtime rejects the
-process memory layout during initialization. The specific host setting behind
-that layout remains unconfirmed. TSan execution is still blocked, and Clang
-verification remains unavailable on this host. No system settings were changed.
+The standalone reproduction showed that GCC's TSan runtime rejected the
+WSL2 process memory layout independently of LowLat and GoogleTest. The
+specific host setting behind that layout remains unconfirmed. This remains
+a local GCC/WSL2 limitation. The hosted Clang verification passed without
+changing local OS or security settings.
 
 # Stage 1 — High-resolution timer
 
@@ -260,3 +261,325 @@ sandbox with leak checking enabled. The accuracy run confirmed the
 TSan execution remains blocked by the WSL2 startup error
 `FATAL: ThreadSanitizer: unexpected memory mapping` documented in Stage 0.
 Histogram recording latency has not been measured.
+
+# Stage 3 — SPSC ring buffer
+
+## Architecture and API
+
+The ring buffer passes FIFO messages between exactly one producer and one
+consumer. It owns a fixed inline array of `N` slots. A compile-time check
+requires a nonzero power of two, and every slot is usable. The unsigned
+`std::size_t` indices advance monotonically in logical order and wrap naturally
+in the machine representation. `index & (N - 1)` maps each logical position
+to its physical slot. With a consistent pair of indices, `tail - head == N`
+means full and `tail == head` means empty. The subtraction is unsigned, so a
+valid occupancy in `[0, N]` survives rollover. Because a power-of-two capacity
+divides the counter modulus, rollover also preserves the slot mask.
+
+`SpscRingBuffer<T, N>`, `SpscRingBufferPadded<T, N>`, and
+`SpscRingBufferCached<T, N>` expose the same operations. They accept move-only
+and non-trivial elements, including types with no default constructor.
+
+| Operation | Contract |
+|---|---|
+| `bool try_push(const T&)` | Copy-construct into an available slot. Returns false on observed full and is conditionally `noexcept`. |
+| `bool try_push(T&&)` | Move-construct into an available slot. Returns false on observed full and is conditionally `noexcept`. |
+| `bool try_pop(T& out) noexcept` | Move-assign the oldest element into an existing output object, then destroy the slot element. Returns false on observed empty. |
+| `std::size_t size_approx() const noexcept` | Read the published indices and bound their unsigned difference to `[0, N]`. |
+| `bool empty() const noexcept` | Check whether the approximate size is zero. |
+
+Concurrent observers can sample the indices at different instants. They
+access only atomics and cannot be used as synchronization or as a reservation.
+
+## Memory ordering and lifetime
+
+Only the producer writes `tail_`, and only the consumer writes `head_`.
+Each thread relaxed-loads its own index. The producer placement-constructs
+the payload and release-stores the new tail. A consumer acquire-load that
+observes that publication makes the earlier construction happen-before
+access to the element. In the reverse direction, the consumer move-assigns
+and destroys the element before release-storing head. The producer
+acquire-loads head before reusing the released slot. Relaxed ordering alone
+would keep the index accesses atomic while leaving the ordinary slot accesses
+without those happens-before edges. The two release/acquire handoffs supply
+the ordering the algorithm needs, without a sequentially consistent total
+order across the two atomics.
+
+Each slot contains an `alignas(T)` byte array. Placement new starts the
+lifetime only on insertion, including for over-aligned elements.
+`std::launder` obtains a pointer to the live object at the reused address.
+Pop explicitly destroys the object before releasing the slot. Pop requires
+nonthrowing move assignment, and the queue requires nonthrowing destruction.
+A throwing push constructor leaves tail unchanged. A throwing move
+constructor may already have changed its source. A full push never starts
+construction, and an empty pop leaves the output untouched. Copy and move
+operations on the queue are deleted. Callers must stop and synchronize with
+both workers before destruction. At that point the destructor reads the
+final indices and destroys any elements still queued.
+
+## V1 baseline, V2 padding, and V3 cached indices
+
+**V1** stores adjacent atomics and acquire-loads the other thread's index on
+every attempt. It is the simplest comparison point and has a compact layout.
+Independent head and tail writes can still invalidate the same cache line
+when the indices share it.
+
+**V2** uses `alignas(kCacheLine)` on an index wrapper with a verified size
+of one full cache line. Aligning a member's start alone would leave room
+for other data after the member in that line. V2 reserves two independent
+64-byte regions outside payload storage. The two atomic addresses were
+64 bytes apart on this build. False sharing involves separate variables on
+one line. True sharing remains when a worker reads the peer's atomic. The
+64-byte size is a compile-time assumption. Hardware with a larger coherence
+line can still place both regions on one line.
+
+**V3** groups the producer's `tail_` and non-atomic `cached_head_` in one
+region, and the consumer's `head_` and non-atomic `cached_tail_` in the other.
+Each cache is accessed only by its owner. The producer refreshes cached head
+with an acquire load only at apparent full. A stale head can hide newly
+freed slots, but it cannot authorize overwrite. The consumer refreshes
+cached tail only at apparent empty. A stale tail can hide newly published
+slots, but it cannot authorize reading a slot before publication. The
+previous acquire covers all slots in the range it observed. Every successful
+operation still release-stores its new boundary so the peer can acquire it
+on refresh. The producer never advances more than capacity beyond the cached
+head, and the consumer never passes the cached tail. These bounded unsigned
+distances preserve the full and empty comparisons through counter rollover.
+Observers and shutdown use published indices exclusively.
+
+Measured object size and alignment in bytes on the Stage 3 build:
+
+| Configuration | V1 size / align | V2 size / align | V3 size / align | Mutex size / align |
+|---|---:|---:|---:|---:|
+| `int, 1` | 24 / 8 | 192 / 64 | 192 / 64 | 64 / 8 |
+| `int, 4` | 32 / 8 | 192 / 64 | 192 / 64 | 72 / 8 |
+| `std::uint64_t, 1024` | 8,208 / 8 | 8,320 / 64 | 8,320 / 64 | 8,248 / 8 |
+| `std::string, 16` | 528 / 8 | 640 / 64 | 640 / 64 | 568 / 8 |
+| `alignas(128)` element, 4 slots | 640 / 128 | 640 / 128 | 640 / 128 | 640 / 128 |
+
+V3's cached values fit inside the regions already reserved by V2 in all five
+configurations. Small ordinary queues incurred the largest proportional
+padding overhead.
+
+## Mutex benchmark reference
+
+The private benchmark reference uses one `std::mutex` and RAII ownership via
+`std::lock_guard` for slot and index access. A lock guard releases ownership
+during exception unwinding. It uses the same fixed-capacity storage, FIFO
+operations, masks, and element lifetime rules as the SPSC versions. That
+keeps synchronization as the main intentional difference from the SPSC
+comparison, whereas a dynamically growing queue would also introduce
+allocation and different storage behavior. Acquiring the mutex can block
+and may involve the operating system under contention. A false push or pop
+result describes the protected full or empty state after acquiring the lock.
+
+## Review, testing, and correctness evidence
+
+The final review covered the three queues, the mutex reference, the
+functional and stress tests, the benchmark harness, and their CMake targets.
+It found no defect requiring a source change or invalidating the recorded
+benchmark runs. Worker-written results and the benchmark histogram are read
+after joining. Stress workers retry externally, report failures without
+abandoning a waiting peer, and have cancellation and deadlines. CTest's
+120-second limit also bounds a test process if a worker stops returning from
+a queue operation. Benchmark cancellation is cooperative, with an outer
+process timeout in the reproduction command below.
+
+Functional tests check FIFO, all slots usable, capacity one, physical
+wraparound, failed operations, exception recovery, alignment, and shutdown
+with live elements. The concurrent cases include ten million consecutive
+integer transfers per implementation, structured payload validation,
+move-only ownership transfer, balanced object lifetimes, and concurrent
+bounded observers. Each SPSC version transferred 12 million elements across
+its stress scenarios, and the mutex reference transferred 11 million.
+Per implementation, the move-only and non-trivial stress cases observed
+100,001 and 200,001 constructions respectively, with equal destruction
+counts. Eight-bit models cover full/empty arithmetic, physical masks, and
+conservative cached boundaries across rollover. Production tests exercise
+physical slot wraparound. Full production `std::size_t` rollover is covered
+by the arithmetic argument and reduced-width model.
+
+The final Release suite passed 132/132 in 4.61 s. Debug ASan+UBSan passed
+132/132 in 19.34 s outside the sandbox with leak detection enabled.
+
+### ThreadSanitizer verification
+
+**PASS** for the GitHub-hosted Clang configuration. Local GCC TSan compiled
+and linked on WSL2, but initialization failed during GoogleTest discovery
+with `FATAL: ThreadSanitizer: unexpected memory mapping`. The executable
+exited 66 and CTest exited 8. The same failure occurred in a standalone
+program. It remains an environment-specific limitation of the local
+GCC/WSL2 configuration.
+
+The first hosted Clang build hit a separate link error. The global
+`operator new` and `operator delete` replacements in
+`test_histogram_allocations.cpp` collided with definitions in Clang's
+`libclang_rt.tsan_cxx-x86_64.a(tsan_new_delete.cpp.o)`. CMake excludes only
+the allocation-counting executable and its three CTest cases in Clang TSan
+builds. The main test executable remains instrumented. These three cases
+remain enabled in Release and ASan+UBSan. The GCC TSan configuration also
+keeps their registration.
+
+- `LatencyHistogramAllocationTest.DetectsIntentionalAllocation`
+- `LatencyHistogramAllocationTest.RecordsOneMillionSamplesWithoutAllocations`
+- `LatencyHistogramAllocationTest.QueriesMergeAndResetDoNotAllocate`
+
+The independently inspected artifact `tsan-logs-clang-18.zip` is from
+ThreadSanitizer #2 on branch `ci/tsan` at commit `e696960`. The GitHub-hosted
+runner used Ubuntu 24.04.5 LTS, Clang 18.1.3, and CMake 3.31.6.
+[Workflow run 49244944653](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49244944653) ·
+[Artifact 16730727243](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49244944653/artifacts/16730727243)
+
+The standalone TSan smoke test passed. CTest passed 129/129 in 34.89 s.
+The JUnit report recorded 129 cases with zero failures, disabled cases, or
+skips. All 27 SPSC concurrent stress cases, all eight mutex concurrent
+stress cases, and both rollover model tests passed. No ThreadSanitizer
+warning, fatal error, or summary report appeared in the supplied logs.
+`verification.log` records `Verified all 129 tests passed under ThreadSanitizer.`
+
+| Ten-million-element stress test | Result | TSan test time |
+|---|---|---:|
+| V1 | PASS | 3.83 s |
+| V2 | PASS | 3.21 s |
+| V3 | PASS | 1.91 s |
+| Mutex | PASS | 14.90 s |
+
+These durations come from sanitizer test execution. The separate Release
+performance measurements are recorded below. TSan provides dynamic evidence
+for the executions and interleavings exercised by the suite. Race freedom
+across all possible executions still depends on the synchronization
+invariants and their review.
+
+On a compatible native Linux host or Linux CI runner, run from the repository
+root with a TSan-capable GCC or Clang toolchain:
+
+```bash
+cmake -S lowlat -B build-stage3-tsan -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_STANDARD=17 -DLOWLAT_BUILD_BENCHMARKS=OFF \
+  -DLOWLAT_SANITIZE=thread -DCMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE=PRE_TEST
+cmake --build build-stage3-tsan -j 3
+ctest --test-dir build-stage3-tsan --output-on-failure
+```
+
+## Benchmark methodology
+
+The host measurement environment was an Intel Core i7-5600U @ 2.60 GHz,
+Ubuntu 24.04.5 LTS under WSL2 kernel
+`6.18.58.1-microsoft-standard-WSL2`, GCC 13.3.0, CMake 3.28.3, and Google
+Benchmark v1.9.1. Release used
+`-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`, with sanitizers
+disabled. The guest exposed two cores and four logical CPUs, with sibling
+pairs 0/1 and 2/3. All measured runs verified the producer pinned to guest
+CPU 0 and the consumer to guest CPU 2. Guest affinity does not guarantee
+exclusive physical-core placement or control scheduling on the Windows host.
+
+Each named Google Benchmark case runs exactly one transfer with capacity
+1,024 and 100,000 warm-up transfers. There are five measured repetitions per
+implementation per workload, and implementation order rotates each round.
+The producer and consumer use the same external retry policy across
+implementations. The clock starts after both workers arrive at the measured
+phase and the warm-up queue is confirmed empty. The consumer stops the clock
+after processing the last value. Queue construction, thread creation,
+warm-up, joins, percentile queries, and output formatting are outside the
+measured interval. Google Benchmark receives the elapsed wall time via
+`SetIterationTime`.
+
+Throughput transfers 10,000,000 eight-byte integers per run and validates
+each value without per-element timestamps. Elements per second counts each
+transfer once. Amortized nanoseconds per element divides wall time by that
+count and describes aggregate transfer cost. Latency uses a separate
+16-byte timestamped payload and records 1,000,000 samples per run.
+The producer timestamps immediately before each push attempt, and the
+consumer timestamps immediately after the successful pop. This includes the
+successful push, time resident in the queue, successful pop, and clock
+overhead. Earlier unsuccessful push attempts are outside the sample.
+Sequence and timestamp checks precede histogram recording. Timestamping
+and recording can change the workload's timing and queue occupancy.
+
+The consumer owns the histogram until join. Percentiles use the histogram's
+bucket lower-bound estimates and the documented bucket approximation of less
+than 0.78125% relative value error at the selected rank. A table entry is
+the median of five run-level values for that statistic. It gives each run
+equal weight and differs from a percentile calculated over pooled samples.
+
+The preserved evidence contains 20 throughput runs, 20 latency runs, and
+the corresponding 40 successful raw Google Benchmark records. The explicit
+affinity and unpinned smoke runs are outside this comparison.
+[Throughput CSV](benchmarks/spsc_throughput.csv) ·
+[Latency CSV](benchmarks/spsc_latency.csv) ·
+[Raw JSON](benchmarks/spsc_runs.json)
+
+To reproduce the performance run from the repository root:
+
+```bash
+cmake -S lowlat -B build-stage3-bench -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=17 -DLOWLAT_BUILD_BENCHMARKS=ON -DLOWLAT_SANITIZE=
+cmake --build build-stage3-bench --target bench_timer bench_spsc -j 3
+timeout 600s build-stage3-bench/benchmarks/bench_spsc \
+  --benchmark_min_warmup_time=0 \
+  --benchmark_out=spsc_reproduction.json --benchmark_out_format=json
+```
+
+## Measured throughput
+
+| Queue | Min M/s | Median M/s | Max M/s | Amortized ns/element | Speedup vs mutex | Speedup vs V1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Mutex | 4.894 | 5.112 | 5.408 | 195.62 | 1.00x | 0.076x |
+| V1 | 58.648 | 67.024 | 71.056 | 14.92 | 13.11x | 1.00x |
+| V2 | 63.350 | 74.478 | 81.642 | 13.43 | 14.57x | 1.11x |
+| V3 | 107.751 | 146.543 | 212.724 | 6.82 | 28.67x | 2.19x |
+
+## Measured latency
+
+Values are nanoseconds and are medians of five per-run statistics. The
+last column is the median of the five run maxima. The largest individual
+maximum for each implementation can be read from the latency CSV.
+
+| Queue | Min | Mean | p50 | p90 | p99 | p99.9 | Median run max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mutex | 0 | 180283 | 118272 | 327680 | 442368 | 917504 | 948700 |
+| V1 | 100 | 37597 | 40192 | 49664 | 87552 | 160768 | 325875 |
+| V2 | 91 | 46701 | 48896 | 58624 | 95744 | 165888 | 429857 |
+| V3 | 100 | 44412 | 45312 | 47872 | 89088 | 181248 | 307267 |
+
+## Performance interpretation and trade-offs
+
+V3 achieved the highest median throughput, at 28.67x the mutex queue and
+2.19x V1. V2 achieved about 1.11x V1. V3 also had substantial run-to-run
+variation, from 107.751 to 212.724 million elements per second. In the
+separate latency workload V1 had lower p50, p99, and p99.9 than both V2 and
+V3. A higher transfer rate does not imply lower individual message
+latency. Queue occupancy, instrumentation, guest scheduling, and
+virtualization could influence those results. The measurements do not
+isolate their effects, and no hardware-counter evidence establishes a
+cache-coherence cause. These results describe this machine and workload.
+A zero mutex minimum means both timestamps were equal at the observed
+timer resolution.
+
+The SPSC queue control paths and observers take constant time. Storage is
+fixed and proportional to capacity and element size, plus index and
+alignment overhead. The queues make no explicit allocations, but element
+operations can allocate or block. The atomics are required to be lock-free.
+An end-to-end wait-free guarantee would also require bounded individual
+atomic and element operations. Padding trades footprint for index
+separation. Cached indices can avoid remote reads within a previously
+observed range, and workloads near full or empty may still refresh often.
+Only one producer and one consumer may operate on each queue.
+
+## README Stage 3 completion checklist
+
+| README requirement | Status | Evidence |
+|---|---|---|
+| Correct lock-free SPSC design and documented API | PASS | All three variants use always-lock-free index atomics and expose both pushes, pop, and the two observers. |
+| Power-of-two capacity and masked indexing | PASS | Compile-time capacity checks and wraparound tests. |
+| Producer-owned tail, consumer-owned head, natural rollover, and full/empty detection | PASS | Source review, capacity-one tests, and both rollover models. |
+| Relaxed owned loads, remote acquire loads, and release publication and reuse | PASS | Both happens-before directions reviewed. |
+| Cache-line separation in padded variants | PASS | Separate 64-byte regions verified at compile time and by layout checks. |
+| V1 baseline, V2 padding, V3 cached remote indices as separate iterations | PASS | Existing commits `83342f6`, `f67d745`, and `9441f93`. |
+| Single-thread FIFO, full/empty behavior, and physical wraparound | PASS | Typed functional tests passed for V1, V2, and V3. |
+| Two-thread ten-million-element transfer with strict order and no loss | PASS | Each implementation passed in Release, ASan+UBSan, and hosted Clang TSan. |
+| Non-trivial elements, strings, move-only values, and lifetime handling | PASS | Functional and stress coverage passed in both configurations. |
+| ASan and UBSan stress verification | PASS | Full Debug suite passed 132/132. |
+| TSan stress verification | PASS | Hosted Clang TSan passed all 129 registered cases, including every queue stress case. |
+| Throughput and latency measurements for V1, V2, and V3 | PASS | Five measured runs per workload and implementation, plus the mutex reference. |
+| Combined README completion criterion | PASS | ASan, UBSan, and hosted Clang TSan passed. Throughput and latency measurements for V1, V2, and V3 are preserved. |
