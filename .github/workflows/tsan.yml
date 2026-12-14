@@ -90,7 +90,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           clang = os.environ["CXX"] == "clang++-18"
-          expected_count = 149 if clang else 152
+          expected_count = 149 if clang else 159
           tests = json.loads(Path("tsan-logs/discovered-tests.json").read_text())["tests"]
           if len(tests) != expected_count:
               raise SystemExit(f"Expected {expected_count} registered tests, found {len(tests)}")
@@ -136,11 +136,24 @@ jobs:
               "LatencyHistogramAllocationTest.RecordsOneMillionSamplesWithoutAllocations",
               "LatencyHistogramAllocationTest.QueriesMergeAndResetDoNotAllocate",
           }
-          registered = {case for case in filters if case.startswith("LatencyHistogramAllocationTest.")}
+          allocations.update({
+              "AllocationTrackerTest.DetectsScalarArrayAlignedAndNothrowRequests",
+              "MemoryPoolAllocationTest.InitializesAndDestroysEmptyPoolWithoutRequests",
+              "MemoryPoolAllocationTest.CompletesOneMillionCyclesWithoutRequests",
+              "MemoryPoolAllocationTest.ReusesAllSlotsAfterOutOfOrderDestruction",
+              "MemoryPoolAllocationTest.CleansUpNonTrivialObjectsWithoutRequests",
+              "MemoryPoolAllocationTest.ReusesOverAlignedSlotsWithoutRequests",
+              "MemoryPoolAllocationTest.ObservesOnlyElementOwnedAllocationAndRelease",
+          })
+          registered = {
+              test for test in filters
+              if test.startswith(("LatencyHistogramAllocationTest.", "AllocationTrackerTest.",
+                                  "MemoryPoolAllocationTest."))
+          }
           if registered != (set() if clang else allocations):
               raise SystemExit(f"Unexpected allocation-test registrations: {sorted(registered)}")
           if clang:
-              print("Clang TSan intentionally excludes these 3 allocation-counting cases:")
+              print(f"Clang TSan intentionally excludes these {len(allocations)} allocation-counting cases:")
               print(*sorted(allocations), sep="\n")
 
           cases = list(ET.parse("tsan-logs/ctest.xml").iter("testcase"))

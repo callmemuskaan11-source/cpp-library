@@ -25,7 +25,7 @@ gtest_discover_tests(lowlat_tests PROPERTIES TIMEOUT 120)
 
 # Keep global allocation replacements out of the main test executable.
 if(LOWLAT_SANITIZE STREQUAL "thread" AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
-    message(STATUS "Excluding lowlat_allocation_tests (3 cases): global new/delete replacements conflict with Clang ThreadSanitizer")
+    message(STATUS "Excluding lowlat_allocation_tests: global new/delete replacements conflict with Clang ThreadSanitizer")
 else()
     add_executable(lowlat_allocation_tests test_histogram_allocations.cpp)
     target_link_libraries(lowlat_allocation_tests PRIVATE lowlat GTest::gtest_main)
