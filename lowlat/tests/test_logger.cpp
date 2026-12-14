@@ -11,8 +11,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -211,7 +213,7 @@ using lowlat::format_log_message;
 static_assert(!std::is_copy_constructible_v<AsyncLogger<>>);
 static_assert(!std::is_move_constructible_v<AsyncLogger<>>);
 static_assert(std::is_nothrow_destructible_v<AsyncLogger<>>);
-static_assert(noexcept(std::declval<AsyncLogger<>&>().log(LogLevel::Info, "{}", 1)));
+static_assert(!noexcept(std::declval<AsyncLogger<>&>().log(LogLevel::Info, "{}", 1)));
 
 TEST(LogFormatterTest, HandlesEmptyPlainAndSingleArgumentFormats) {
     EXPECT_EQ(format_log_message(make_log_entry(LogLevel::Info, "")), "");
@@ -501,6 +503,306 @@ TEST(AsyncLoggerStressTest, DrainsOneHundredThousandAcceptedMessagesInFifoOrder)
     EXPECT_EQ(duplicates, 0U);
     EXPECT_TRUE(fifo);
     EXPECT_TRUE(values_match);
+}
+
+std::string read_only_message(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::string line;
+    RecordView record;
+    if (!std::getline(file, line) || !parse_record(line, record)) {
+        throw std::runtime_error("Expected a log record");
+    }
+    const std::string message(record.message);
+    if (std::getline(file, line) || !file.eof()) {
+        throw std::runtime_error("Expected exactly one log record");
+    }
+    return message;
+}
+
+TEST(AsyncLoggerRegistrationTest, PreparesOnceAndRoutesTwoLoggersOnOneThread) {
+    const LogTestDirectory first_file;
+    const LogTestDirectory second_file;
+    AsyncLogger<1> first(first_file.file);
+    AsyncLogger<1> second(second_file.file);
+
+    EXPECT_EQ(first.registered_producers(), 0U);
+    EXPECT_EQ(second.registered_producers(), 0U);
+    ASSERT_TRUE(first.prepare_producer());
+    ASSERT_TRUE(first.prepare_producer());
+    EXPECT_EQ(first.registered_producers(), 1U);
+    EXPECT_EQ(second.registered_producers(), 0U);
+
+    ASSERT_TRUE(first.log(LogLevel::Info, "first {}", 7));
+    ASSERT_TRUE(second.log(LogLevel::Info, "second {}", 9));
+    ASSERT_TRUE(second.prepare_producer());
+    EXPECT_EQ(first.registered_producers(), 1U);
+    EXPECT_EQ(second.registered_producers(), 1U);
+    first.stop();
+    EXPECT_FALSE(first.prepare_producer());
+    EXPECT_FALSE(first.log(LogLevel::Info, "stopped"));
+    second.stop();
+    EXPECT_EQ(read_only_message(first_file.file), "first 7");
+    EXPECT_EQ(read_only_message(second_file.file), "second 9");
+}
+
+TEST(AsyncLoggerRegistrationTest, ReusesLoggerAddressWithoutReusingThreadLocalQueue) {
+    const LogTestDirectory first_file;
+    const LogTestDirectory second_file;
+    std::optional<AsyncLogger<1>> storage;
+    auto& first = storage.emplace(first_file.file);
+    const auto address = reinterpret_cast<std::uintptr_t>(&first);
+    ASSERT_TRUE(first.log(LogLevel::Info, "before destruction"));
+    first.stop();
+    storage.reset();
+
+    // This producer thread and its cached registration survive reset().
+    auto& second = storage.emplace(second_file.file);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(&second), address);
+    EXPECT_EQ(second.registered_producers(), 0U);
+    ASSERT_TRUE(second.log(LogLevel::Info, "after recreation"));
+    EXPECT_EQ(second.registered_producers(), 1U);
+    second.stop();
+    EXPECT_EQ(read_only_message(first_file.file), "before destruction");
+    EXPECT_EQ(read_only_message(second_file.file), "after recreation");
+}
+
+TEST(AsyncLoggerRegistrationTest, DiscoversLateProducerAfterOutputHasStarted) {
+    const LogTestDirectory output;
+    AsyncLogger<4> logger(output.file);
+    constexpr unsigned count = 256;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(30);
+
+    const auto submit = [&](const auto& format, unsigned first, unsigned last) {
+        for (unsigned value = first; value < last; ++value) {
+            while (!logger.log(LogLevel::Info, format, value)) {
+                if (Clock::now() >= deadline) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+        }
+        return true;
+    };
+    static constexpr char busy_format[] =
+        "busy {} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    ASSERT_TRUE(submit(busy_format, 0, count));
+    // Observe a real buffered write before registering the next producer.
+    while (std::filesystem::file_size(output.file) == 0 && Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_GT(std::filesystem::file_size(output.file), 0U);
+    EXPECT_EQ(logger.registered_producers(), 1U);
+
+    auto sparse = std::async(std::launch::async, [&] {
+        if (!logger.prepare_producer()) {
+            return false;
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            while (!logger.log(LogLevel::Warn, "late {}", i)) {
+                if (Clock::now() >= deadline) {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+        }
+        return true;
+    });
+    const bool busy_finished = submit(busy_format, count, 2 * count);
+    EXPECT_TRUE(sparse.get());
+    EXPECT_TRUE(busy_finished);
+    EXPECT_EQ(logger.registered_producers(), 2U);
+    logger.stop();
+
+    std::ifstream file(output.file);
+    std::string line;
+    unsigned busy_count = 0;
+    unsigned sparse_count = 0;
+    while (std::getline(file, line)) {
+        RecordView record;
+        ASSERT_TRUE(parse_record(line, record));
+        if (record.level == "INFO") {
+            const auto prefix = "busy " + std::to_string(busy_count++) + " ";
+            EXPECT_EQ(record.message.substr(0, prefix.size()), prefix);
+        } else {
+            EXPECT_EQ(record.level, "WARN");
+            EXPECT_EQ(record.message, "late " + std::to_string(sparse_count++));
+        }
+    }
+    EXPECT_TRUE(file.eof());
+    EXPECT_EQ(busy_count, 2 * count);
+    EXPECT_EQ(sparse_count, 3U);
+}
+
+TEST(AsyncLoggerRegistrationTest, BoundedVisitsReachSparseAndExitedProducers) {
+    using Queue = lowlat::SpscRingBufferCached<LogEntry, 2>;
+    Queue busy;
+    Queue sparse;
+    const auto busy_entry = make_log_entry(LogLevel::Info, "busy");
+    const auto sparse_entry = make_log_entry(LogLevel::Warn, "sparse");
+    ASSERT_TRUE(busy.try_push(busy_entry));
+    ASSERT_TRUE(busy.try_push(busy_entry));
+    EXPECT_FALSE(busy.try_push(busy_entry));
+
+    // This producer exits before its queue has been visited at all.
+    bool queued = false;
+    std::thread producer([&] { queued = sparse.try_push(sparse_entry); });
+    producer.join();
+    ASSERT_TRUE(queued);
+
+    const std::array<Queue*, 2> queues{&busy, &sparse};
+    unsigned busy_count = 0;
+    unsigned sparse_count = 0;
+    // Continuously replenish the busy queue in the same test thread. The
+    // worker's real visit primitive must service sparse even while busy is full.
+    const auto visit = [&](const LogEntry& entry) {
+        if (entry.level == LogLevel::Info) {
+            ++busy_count;
+            EXPECT_TRUE(busy.try_push(busy_entry));
+        } else {
+            EXPECT_EQ(entry.level, LogLevel::Warn);
+            ++sparse_count;
+            EXPECT_EQ(busy_count, 64U);
+            EXPECT_EQ(busy.size_approx(), 2U);
+        }
+    };
+    EXPECT_TRUE(lowlat::detail::visit_log_queues(queues, visit));
+    EXPECT_EQ(sparse_count, 1U);
+    EXPECT_TRUE(sparse.empty());
+    EXPECT_TRUE(lowlat::detail::visit_log_queues(queues, visit));
+    EXPECT_EQ(busy_count, 128U);
+    EXPECT_EQ(sparse_count, 1U);
+}
+
+struct SubmissionCounts {
+    std::size_t attempts = 0;
+    std::size_t accepted = 0;
+};
+
+bool parse_producer_message(std::string_view text, unsigned& producer, unsigned& sequence,
+                            unsigned& payload) {
+    const auto first = text.find(' ');
+    if (first == std::string_view::npos || !parse_number(text.substr(0, first), producer)) {
+        return false;
+    }
+    text.remove_prefix(first + 1);
+    const auto second = text.find(' ');
+    return second != std::string_view::npos && parse_number(text.substr(0, second), sequence) &&
+           parse_number(text.substr(second + 1), payload);
+}
+
+TEST(AsyncLoggerStressTest, DrainsFourConcurrentProducerQueuesInPerProducerFifoOrder) {
+    constexpr unsigned producers = 4;
+    constexpr unsigned target = 100'000;
+    const LogTestDirectory output;
+    AsyncLogger<32> logger(output.file);
+    std::array<SubmissionCounts, producers> submitted{};
+    std::array<std::exception_ptr, producers> producer_errors{};
+    std::array<std::thread, producers> threads;
+    std::promise<bool> start;
+    const auto ready = start.get_future().share();
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(75);
+
+    try {
+        for (unsigned i = 0; i < producers; ++i) {
+            threads[i] = std::thread([&, i] {
+                try {
+                    if (!ready.get() || (i % 2 == 0 && !logger.prepare_producer())) {
+                        return;
+                    }
+                    auto& counts = submitted[i];
+                    while (counts.accepted < target && Clock::now() < deadline) {
+                        const auto sequence = static_cast<unsigned>(counts.accepted);
+                        ++counts.attempts;
+                        if (logger.log(LogLevel::Info, "{} {} {}", i, sequence, i * target + sequence)) {
+                            ++counts.accepted;
+                        } else {
+                            std::this_thread::yield();
+                        }
+                    }
+                } catch (...) {
+                    producer_errors[i] = std::current_exception();
+                }
+            });
+        }
+    } catch (...) {
+        start.set_value(false);
+        for (auto& thread : threads) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        throw;
+    }
+    start.set_value(true);
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    ASSERT_NO_THROW(logger.stop());
+    for (const auto& error : producer_errors) {
+        ASSERT_FALSE(error);
+    }
+    EXPECT_EQ(logger.registered_producers(), producers);
+
+    std::ifstream file(output.file);
+    ASSERT_TRUE(file.is_open());
+    std::array<std::bitset<target>, producers> seen{};
+    std::array<std::size_t, producers> parsed{};
+    std::array<std::size_t, producers> duplicates{};
+    std::array<bool, producers> fifo{true, true, true, true};
+    std::string line;
+    std::size_t lines = 0;
+    bool payloads_match = true;
+    while (std::getline(file, line)) {
+        ++lines;
+        RecordView record;
+        unsigned id = 0;
+        unsigned sequence = 0;
+        unsigned payload = 0;
+        if (!parse_record(line, record) ||
+            !parse_producer_message(record.message, id, sequence, payload) ||
+            id >= producers || sequence >= submitted[id].accepted) {
+            continue;
+        }
+        fifo[id] &= sequence == parsed[id]++;
+        duplicates[id] += seen[id][sequence];
+        seen[id].set(sequence);
+        payloads_match &= payload == id * target + sequence && record.level == "INFO";
+    }
+    std::size_t total_attempts = 0;
+    std::size_t total_accepted = 0;
+    std::size_t total_parsed = 0;
+    std::size_t total_duplicates = 0;
+    std::size_t total_missing = 0;
+    bool all_fifo = true;
+    for (unsigned i = 0; i < producers; ++i) {
+        const auto missing = submitted[i].accepted - seen[i].count();
+        const auto rejected = submitted[i].attempts - submitted[i].accepted;
+        std::cout << "multi_logger producer=" << i << " attempts=" << submitted[i].attempts
+                  << " accepted=" << submitted[i].accepted << " rejected=" << rejected
+                  << " parsed=" << parsed[i] << " missing=" << missing
+                  << " duplicates=" << duplicates[i] << " fifo=" << fifo[i] << '\n';
+        EXPECT_EQ(submitted[i].accepted, target);
+        EXPECT_EQ(parsed[i], submitted[i].accepted);
+        EXPECT_EQ(missing, 0U);
+        EXPECT_EQ(duplicates[i], 0U);
+        EXPECT_TRUE(fifo[i]);
+        total_attempts += submitted[i].attempts;
+        total_accepted += submitted[i].accepted;
+        total_parsed += parsed[i];
+        total_duplicates += duplicates[i];
+        total_missing += missing;
+        all_fifo &= fifo[i];
+    }
+    std::cout << "multi_logger total attempts=" << total_attempts << " accepted=" << total_accepted
+              << " rejected=" << total_attempts - total_accepted << " parsed=" << total_parsed
+              << " missing=" << total_missing << " duplicates=" << total_duplicates
+              << " fifo=" << all_fifo << " values=" << payloads_match << '\n';
+    EXPECT_TRUE(file.eof());
+    EXPECT_EQ(lines, total_accepted);
+    EXPECT_GT(total_attempts, total_accepted);
+    EXPECT_TRUE(payloads_match);
 }
 
 }  // namespace

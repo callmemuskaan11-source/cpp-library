@@ -15,12 +15,17 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace lowlat {
 
@@ -232,12 +237,53 @@ inline std::string format_log_message(const LogEntry& entry) {
     return argument == entry.argument_count ? output.str() : error;
 }
 
-// One designated producer and one worker. Finish submission and synchronize
-// with the producer before stop() or destruction. Calls to stop() must be
-// sequential. The logger and borrowed format strings must outlive consumption.
+namespace detail {
+
+inline std::uint64_t next_logger_identity() {
+    static std::atomic<std::uint64_t> next{1};
+    // Identity allocation only needs uniqueness. It publishes no other state.
+    auto id = next.load(std::memory_order_relaxed);
+    for (;;) {
+        if (id == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::overflow_error("AsyncLogger instance identities exhausted");
+        }
+        // Saturate instead of wrapping so a cached identity can never match
+        // a later logger, even when its address is reused.
+        if (next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+            return id;
+        }
+    }
+}
+
+template <typename Queues, typename Consume>
+bool visit_log_queues(const Queues& queues, Consume&& consume) {
+    constexpr std::size_t batch_limit = 64;
+    bool processed = false;
+    LogEntry entry;
+    for (auto* queue : queues) {
+        for (std::size_t count = 0; count < batch_limit && queue->try_pop(entry); ++count) {
+            consume(entry);
+            processed = true;
+        }
+    }
+    return processed;
+}
+
+}  // namespace detail
+
+// One SPSC queue per producer thread and one worker. Quiesce and synchronize
+// with every producer before stop() or destruction starts. Registration and
+// submission must not overlap shutdown. Calls to stop() must be sequential.
+// The logger and borrowed format strings must outlive consumption.
 template <std::size_t Capacity = 1024>
 class AsyncLogger {
+    static_assert(Capacity != 0 && (Capacity & (Capacity - 1)) == 0,
+                  "Producer queue capacity must be a nonzero power of two");
     static_assert(std::atomic<bool>::is_always_lock_free, "Logger flags must be lock-free");
+
+    using Queue = SpscRingBufferCached<LogEntry, Capacity>;
+    using Registrations = std::unordered_map<std::uint64_t, Queue*>;
 
 public:
     // Open synchronously in truncate mode. Ownership of the buffered stream
@@ -265,17 +311,35 @@ public:
         }
     }
 
-    // One attempt. Full, stopped, and observed worker failures return false.
-    // Acceptance means queued. The clock has platform-dependent timing costs.
-    template <std::size_t N, typename... Args>
-    bool log(LogLevel level, const char (&format)[N], Args&&... args) noexcept {
-        // Shutdown is ordered after producer quiescence. Failure is only a
-        // rejection flag here; the exception is published by joining.
-        if (stop_requested_.load(std::memory_order_relaxed) ||
-            failed_.load(std::memory_order_relaxed)) {
+    // Cold preparation for the calling thread. Repeated calls reuse its queue.
+    // Allocation and registration errors propagate. There is no fixed producer
+    // limit; queues, including those of exited threads, are retained until
+    // logger destruction.
+    bool prepare_producer() {
+        if (!accepting()) {
             return false;
         }
-        return queue_.try_push(make_log_entry(level, format, std::forward<Args>(args)...));
+        static_cast<void>(producer_queue());
+        return true;
+    }
+
+    // Diagnostic count of published queues, including those of exited threads.
+    std::size_t registered_producers() const noexcept {
+        // The count is descriptive and does not grant access to the registry.
+        return published_count_.load(std::memory_order_relaxed);
+    }
+
+    // First submission may throw while registering. An established producer
+    // looks up its queue and attempts one push without a registry lock or
+    // allocation. Full, stopped, and observed worker failures return false.
+    // Acceptance means queued. The clock has platform-dependent timing costs.
+    template <std::size_t N, typename... Args>
+    bool log(LogLevel level, const char (&format)[N], Args&&... args) {
+        if (!accepting()) {
+            return false;
+        }
+        auto& queue = producer_queue();
+        return queue.try_push(make_log_entry(level, format, std::forward<Args>(args)...));
     }
 
     template <std::size_t N, typename... Args>
@@ -292,6 +356,50 @@ public:
     }
 
 private:
+    bool accepting() const noexcept {
+        // Shutdown is ordered after producer quiescence. Failure is only a
+        // rejection flag here; the exception is published by joining.
+        return !stop_requested_.load(std::memory_order_relaxed) &&
+               !failed_.load(std::memory_order_relaxed);
+    }
+
+    Queue& producer_queue() {
+        // Borrowed pointers only. TLS destruction never calls into a logger.
+        // Entries can outlive their queues but are only read on a matching,
+        // non-reused logger identity while that logger is alive.
+        static thread_local Registrations registrations;
+        const auto found = registrations.find(identity_);
+        if (found != registrations.end()) {
+            return *found->second;
+        }
+
+        auto queue = std::make_unique<Queue>();
+        auto* const address = queue.get();
+        const auto cached = registrations.emplace(identity_, nullptr).first;
+        try {
+            const std::lock_guard<std::mutex> lock(registry_mutex_);
+            queues_.push_back(std::move(queue));
+            // Publish the initialized addition. The mutex protects the vector
+            // itself; the count lets the worker skip an unchanged snapshot.
+            published_count_.store(queues_.size(), std::memory_order_release);
+        } catch (...) {
+            registrations.erase(cached);
+            throw;
+        }
+        cached->second = address;
+        return *address;
+    }
+
+    void refresh_snapshot(std::vector<Queue*>& snapshot) {
+        // Acquire the registration publication before refreshing membership.
+        if (published_count_.load(std::memory_order_acquire) != snapshot.size()) {
+            const std::lock_guard<std::mutex> lock(registry_mutex_);
+            for (std::size_t i = snapshot.size(); i < queues_.size(); ++i) {
+                snapshot.push_back(queues_[i].get());
+            }
+        }
+    }
+
     static void write_entry(std::ostream& output, const LogEntry& entry) {
         output << '[' << entry.timestamp_ns << "] [" << to_string(entry.level) << "] "
                << format_log_message(entry) << '\n';
@@ -299,24 +407,19 @@ private:
 
     void consume(std::ofstream& output) noexcept {
         try {
-            constexpr std::size_t batch_limit = 64;
             constexpr auto idle_delay = std::chrono::microseconds(100);
-            LogEntry entry;
+            std::vector<Queue*> snapshot;
+            const auto write = [&](const LogEntry& entry) { write_entry(output, entry); };
             // Acquire the owner's release so final-drain pops observe all
-            // publications from the already quiesced producer.
+            // publications from all already quiesced producers.
             while (!stop_requested_.load(std::memory_order_acquire)) {
-                std::size_t processed = 0;
-                while (processed != batch_limit && queue_.try_pop(entry)) {
-                    write_entry(output, entry);
-                    ++processed;
-                }
-                if (processed == 0) {
+                refresh_snapshot(snapshot);
+                if (!detail::visit_log_queues(snapshot, write)) {
                     std::this_thread::sleep_for(idle_delay);
                 }
             }
-            while (queue_.try_pop(entry)) {
-                write_entry(output, entry);
-            }
+            refresh_snapshot(snapshot);
+            while (detail::visit_log_queues(snapshot, write)) {}
             output.flush();
             output.close();
         } catch (...) {
@@ -335,7 +438,10 @@ private:
         }
     }
 
-    SpscRingBufferCached<LogEntry, Capacity> queue_;
+    const std::uint64_t identity_ = detail::next_logger_identity();
+    std::mutex registry_mutex_;
+    std::vector<std::unique_ptr<Queue>> queues_;
+    std::atomic<std::size_t> published_count_{0};
     // Both flags are written only on cold lifecycle transitions. Keep them
     // compact; the queue already separates its hot producer/consumer indices.
     std::atomic<bool> stop_requested_{false};
