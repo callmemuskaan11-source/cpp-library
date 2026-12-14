@@ -90,7 +90,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           clang = os.environ["CXX"] == "clang++-18"
-          expected_count = 176 if clang else 186
+          expected_count = 185 if clang else 195
           tests = json.loads(Path("tsan-logs/discovered-tests.json").read_text())["tests"]
           if len(tests) != expected_count:
               raise SystemExit(f"Expected {expected_count} registered tests, found {len(tests)}")
@@ -115,6 +115,11 @@ jobs:
               "SpscStressTest.ModelsCachedBoundariesAcrossEightBitRollover",
               "AsyncLoggerStressTest.DrainsOneHundredThousandAcceptedMessagesInFifoOrder",
               "AsyncLoggerStressTest.DrainsFourConcurrentProducerQueuesInPerProducerFifoOrder",
+              "AsyncLoggerStressTest.AccountsForFourProducerOverloadWithConcurrentFlushAndStop",
+              "AsyncLoggerLifecycleTest.StopWaitsForAdmittedFirstRegistrationAndPublication",
+              "AsyncLoggerLifecycleTest.ConcurrentStopAndFlushWaitForPublishedAdmission",
+              "AsyncLoggerLifecycleTest.WakesFlushOnWorkerFailureWithoutCountingDrops",
+              "AsyncLoggerLifecycleTest.WorkerFailureDuringStopStillSettlesAdmittedCalls",
           })
           required.update(f"MemoryPoolDeathTest.{case}" for case in (
               "RejectsDoubleFreeBeforeReuse",

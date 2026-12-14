@@ -3,17 +3,21 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,6 +25,8 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -655,7 +661,7 @@ TEST(AsyncLoggerRegistrationTest, BoundedVisitsReachSparseAndExitedProducers) {
     unsigned sparse_count = 0;
     // Continuously replenish the busy queue in the same test thread. The
     // worker's real visit primitive must service sparse even while busy is full.
-    const auto visit = [&](const LogEntry& entry) {
+    const auto visit = [&](auto&, const LogEntry& entry) {
         if (entry.level == LogLevel::Info) {
             ++busy_count;
             EXPECT_TRUE(busy.try_push(busy_entry));
@@ -803,6 +809,462 @@ TEST(AsyncLoggerStressTest, DrainsFourConcurrentProducerQueuesInPerProducerFifoO
     EXPECT_EQ(lines, total_accepted);
     EXPECT_GT(total_attempts, total_accepted);
     EXPECT_TRUE(payloads_match);
+}
+
+using lowlat::LogSubmission;
+using lowlat::detail::LoggerTestPoint;
+
+// Test-only bounded gates. The default logger compiles out the hook calls.
+class LoggerGate {
+public:
+    LoggerGate() = default;
+    explicit LoggerGate(bool open) : open_(open) {}
+
+    void reach() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        reached_ = true;
+        condition_.notify_all();
+        condition_.wait_for(lock, std::chrono::seconds(15), [this] { return open_; });
+    }
+
+    bool wait_until_reached() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return condition_.wait_for(lock, std::chrono::seconds(15), [this] { return reached_; });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        open_ = true;
+        condition_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool reached_ = false;
+    bool open_ = false;
+};
+
+struct LoggerTestHooks {
+    static inline std::array<LoggerGate*, 5> gates{};
+    static inline thread_local LoggerGate* admission_pause = nullptr;
+    static inline LoggerGate* second_visit = nullptr;
+
+    static void at(LoggerTestPoint point) noexcept {
+        if (point == LoggerTestPoint::Admitted && admission_pause != nullptr) {
+            admission_pause->reach();
+        }
+        if (point == LoggerTestPoint::BeforeVisit && second_visit != nullptr) {
+            static thread_local unsigned visits = 0;
+            if (++visits == 2) {
+                second_visit->reach();
+            }
+        }
+        if (auto* gate = gates[static_cast<std::size_t>(point)]) {
+            gate->reach();
+        }
+    }
+};
+
+// Install hooks before starting any logger threads and clear them after join.
+class LoggerHookScope {
+public:
+    LoggerHookScope(std::initializer_list<std::pair<LoggerTestPoint, LoggerGate&>> hooks,
+                    LoggerGate* second_visit = nullptr) {
+        LoggerTestHooks::second_visit = second_visit;
+        for (const auto& hook : hooks) {
+            LoggerTestHooks::gates[static_cast<std::size_t>(hook.first)] = &hook.second;
+        }
+    }
+
+    ~LoggerHookScope() {
+        LoggerTestHooks::gates.fill(nullptr);
+        LoggerTestHooks::second_visit = nullptr;
+    }
+};
+
+std::vector<std::string> read_log_messages(const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::vector<std::string> result;
+    std::string line;
+    while (std::getline(file, line)) {
+        RecordView record;
+        if (!parse_record(line, record)) {
+            throw std::runtime_error("Malformed output record");
+        }
+        result.emplace_back(record.message);
+    }
+    if (!file.eof() || file.bad()) {
+        throw std::runtime_error("Unable to read output");
+    }
+    return result;
+}
+
+TEST(AsyncLoggerLifecycleTest, MacrosForwardZeroThroughFourArgumentsOnce) {
+    const LogTestDirectory output;
+    AsyncLogger logger(output.file);
+    unsigned logger_calls = 0;
+    unsigned arg_calls = 0;
+    const auto get_logger = [&]() -> AsyncLogger<>& { ++logger_calls; return logger; };
+    const auto argument = [&](int value) { ++arg_calls; return value; };
+    EXPECT_TRUE(LOG_DEBUG(get_logger(), "zero"));
+    EXPECT_TRUE(LOG_INFO(get_logger(), "{}", argument(1)));
+    EXPECT_TRUE(LOG_WARN(get_logger(), "{} {}", argument(2), argument(3)));
+    EXPECT_TRUE(LOG_DEBUG(get_logger(), "{} {} {}", argument(4), argument(5), argument(6)));
+    EXPECT_TRUE(LOG_ERROR(get_logger(), "{} {} {} {}", argument(7), argument(8), argument(9), argument(10)));
+    EXPECT_EQ(logger_calls, 5U);
+    EXPECT_EQ(arg_calls, 10U);
+    logger.stop();
+
+    const std::array<std::string_view, 5> levels{"DEBUG", "INFO", "WARN", "DEBUG", "ERROR"};
+    const std::array<std::string_view, 5> messages{"zero", "1", "2 3", "4 5 6", "7 8 9 10"};
+    std::ifstream file(output.file);
+    std::string line;
+    for (std::size_t i = 0; i < levels.size(); ++i) {
+        ASSERT_TRUE(std::getline(file, line));
+        RecordView record;
+        ASSERT_TRUE(parse_record(line, record));
+        EXPECT_EQ(record.level, levels[i]);
+        EXPECT_EQ(record.message, messages[i]);
+    }
+    EXPECT_FALSE(std::getline(file, line));
+    EXPECT_TRUE(file.eof());
+}
+
+TEST(AsyncLoggerLifecycleTest, CountsOnlyFullAttemptsAndPreservesOldEntries) {
+    const LogTestDirectory output;
+    LoggerGate worker;
+    const LoggerHookScope hooks{{LoggerTestPoint::BeforeVisit, worker}};
+    AsyncLogger<2, LoggerTestHooks> logger(output.file);
+    EXPECT_TRUE(worker.wait_until_reached());
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "first {}", 1), LogSubmission::Accepted);
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "first {}", 2), LogSubmission::Accepted);
+    EXPECT_EQ(logger.dropped_count(), 0U);
+    auto other = std::async(std::launch::async, [&] {
+        return std::array{
+            logger.log_result(LogLevel::Info, "second {}", 1),
+            logger.log_result(LogLevel::Info, "second {}", 2),
+            logger.log_result(LogLevel::Info, "discard second"),
+        };
+    });
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "discard first"), LogSubmission::Full);
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "discard first again"), LogSubmission::Full);
+    EXPECT_EQ(other.get(), (std::array{LogSubmission::Accepted, LogSubmission::Accepted, LogSubmission::Full}));
+    EXPECT_EQ(logger.dropped_count(), 3U);
+    worker.release();
+    logger.flush();
+    EXPECT_EQ(read_log_messages(output.file),
+              (std::vector<std::string>{"first 1", "first 2", "second 1", "second 2"}));
+    EXPECT_TRUE(logger.log(LogLevel::Info, "first reused"));
+    logger.stop();
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "discard stopped"), LogSubmission::Stopped);
+    EXPECT_FALSE(logger.prepare_producer());
+    EXPECT_EQ(logger.dropped_count(), 3U);
+    EXPECT_EQ(read_log_messages(output.file),
+              (std::vector<std::string>{"first 1", "first 2", "second 1", "second 2", "first reused"}));
+}
+
+TEST(AsyncLoggerLifecycleTest, FlushesEmptyAndRepeatedBoundariesWithoutStopping) {
+    const LogTestDirectory output;
+    AsyncLogger logger(output.file);
+    logger.flush();
+    EXPECT_TRUE(read_log_messages(output.file).empty());
+    ASSERT_TRUE(logger.log(LogLevel::Info, "one"));
+    logger.flush();
+    EXPECT_EQ(read_log_messages(output.file), (std::vector<std::string>{"one"}));
+    ASSERT_TRUE(logger.log(LogLevel::Info, "two"));
+    ASSERT_TRUE(logger.log(LogLevel::Info, "three"));
+    auto first = std::async(std::launch::async, [&] { logger.flush(); });
+    auto second = std::async(std::launch::async, [&] { logger.flush(); });
+    EXPECT_NO_THROW(first.get());
+    EXPECT_NO_THROW(second.get());
+    EXPECT_EQ(read_log_messages(output.file), (std::vector<std::string>{"one", "two", "three"}));
+    logger.stop();
+    EXPECT_NO_THROW(logger.flush());
+}
+
+TEST(AsyncLoggerLifecycleTest, FlushSnapshotsTargetsWhileOtherProducersCanRegister) {
+    const LogTestDirectory output;
+    LoggerGate worker;
+    LoggerGate second_visit;
+    LoggerGate requested(true);
+    const LoggerHookScope hooks({{LoggerTestPoint::BeforeVisit, worker},
+                                 {LoggerTestPoint::FlushRequested, requested}}, &second_visit);
+    AsyncLogger<128, LoggerTestHooks> logger(output.file);
+    EXPECT_TRUE(worker.wait_until_reached());
+    EXPECT_TRUE(logger.log(LogLevel::Info, "first boundary"));
+    auto prior = std::async(std::launch::async, [&] {
+        return logger.log(LogLevel::Info, "second boundary");
+    });
+    EXPECT_TRUE(prior.get());
+    auto flush = std::async(std::launch::async, [&] { logger.flush(); });
+    EXPECT_TRUE(requested.wait_until_reached());
+
+    auto late = std::async(std::launch::async, [&] {
+        return logger.log(LogLevel::Info, "late registration");
+    });
+    EXPECT_TRUE(late.get());
+    for (int i = 0; i < 80; ++i) {
+        EXPECT_TRUE(logger.log(LogLevel::Info, "beyond boundary {}", i));
+    }
+    worker.release();
+    EXPECT_TRUE(second_visit.wait_until_reached());
+    // At least 17 records are still queued after the first 64-entry visit.
+    // A target-based flush must acknowledge even though the queue is nonempty.
+    const auto status = flush.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(status, std::future_status::ready);
+    const auto flushed = status == std::future_status::ready ? read_log_messages(output.file)
+                                                            : std::vector<std::string>{};
+    second_visit.release();
+    EXPECT_NO_THROW(flush.get());
+    EXPECT_NE(std::find(flushed.begin(), flushed.end(), "first boundary"), flushed.end());
+    EXPECT_NE(std::find(flushed.begin(), flushed.end(), "second boundary"), flushed.end());
+    EXPECT_LT(flushed.size(), 83U);
+    logger.stop();
+    EXPECT_EQ(read_log_messages(output.file).size(), 83U);
+}
+
+TEST(AsyncLoggerLifecycleTest, StopWaitsForAdmittedFirstRegistrationAndPublication) {
+    const LogTestDirectory output;
+    LoggerGate admitted;
+    LoggerGate closed(true);
+    const LoggerHookScope hooks{{LoggerTestPoint::Admitted, admitted},
+                                {LoggerTestPoint::AdmissionClosed, closed}};
+    AsyncLogger<2, LoggerTestHooks> logger(output.file);
+    auto producer = std::async(std::launch::async, [&] {
+        return logger.log_result(LogLevel::Info, "admitted before registration");
+    });
+    EXPECT_TRUE(admitted.wait_until_reached());
+    EXPECT_EQ(logger.registered_producers(), 0U);
+    auto stop = std::async(std::launch::async, [&] { logger.stop(); });
+    EXPECT_TRUE(closed.wait_until_reached());
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "rejected"), LogSubmission::Stopped);
+    EXPECT_FALSE(logger.prepare_producer());
+    admitted.release();
+    EXPECT_EQ(producer.get(), LogSubmission::Accepted);
+    EXPECT_NO_THROW(stop.get());
+    EXPECT_EQ(logger.registered_producers(), 1U);
+    EXPECT_EQ(logger.dropped_count(), 0U);
+    EXPECT_EQ(read_only_message(output.file), "admitted before registration");
+}
+
+TEST(AsyncLoggerLifecycleTest, ConcurrentStopAndFlushWaitForPublishedAdmission) {
+    const LogTestDirectory output;
+    LoggerGate published;
+    LoggerGate closed(true);
+    const LoggerHookScope hooks{{LoggerTestPoint::Published, published},
+                                {LoggerTestPoint::AdmissionClosed, closed}};
+    AsyncLogger<2, LoggerTestHooks> logger(output.file);
+    auto producer = std::async(std::launch::async, [&] {
+        return logger.prepare_producer() && logger.log(LogLevel::Info, "published before release");
+    });
+    EXPECT_TRUE(published.wait_until_reached());
+    EXPECT_EQ(logger.registered_producers(), 1U);
+    auto first = std::async(std::launch::async, [&] { logger.stop(); });
+    EXPECT_TRUE(closed.wait_until_reached());
+    auto second = std::async(std::launch::async, [&] { logger.stop(); });
+    auto flush = std::async(std::launch::async, [&] { logger.flush(); });
+    EXPECT_EQ(first.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    published.release();
+    EXPECT_TRUE(producer.get());
+    EXPECT_NO_THROW(first.get());
+    EXPECT_NO_THROW(second.get());
+    EXPECT_NO_THROW(flush.get());
+    EXPECT_EQ(read_only_message(output.file), "published before release");
+}
+
+#if defined(__linux__)
+TEST(AsyncLoggerLifecycleTest, WakesFlushOnWorkerFailureWithoutCountingDrops) {
+    ASSERT_TRUE(std::filesystem::exists("/dev/full"));
+    LoggerGate worker;
+    LoggerGate requested(true);
+    const LoggerHookScope hooks{{LoggerTestPoint::BeforeVisit, worker},
+                                {LoggerTestPoint::FlushRequested, requested}};
+    AsyncLogger<2, LoggerTestHooks> logger("/dev/full");
+    EXPECT_TRUE(worker.wait_until_reached());
+    EXPECT_TRUE(logger.log(LogLevel::Info, "accepted before flush failure"));
+    auto flush = std::async(std::launch::async, [&] { logger.flush(); });
+    EXPECT_TRUE(requested.wait_until_reached());
+    worker.release();
+    EXPECT_THROW(flush.get(), std::ios_base::failure);
+    EXPECT_EQ(logger.log_result(LogLevel::Info, "failed"), LogSubmission::Failed);
+    EXPECT_EQ(logger.dropped_count(), 0U);
+    EXPECT_THROW(logger.stop(), std::ios_base::failure);
+    EXPECT_THROW(logger.flush(), std::ios_base::failure);
+}
+
+TEST(AsyncLoggerLifecycleTest, WorkerFailureDuringStopStillSettlesAdmittedCalls) {
+    ASSERT_TRUE(std::filesystem::exists("/dev/full"));
+    struct LongFormat { char text[65537]; };
+    const auto format = [] {
+        LongFormat value{};
+        std::fill_n(value.text, sizeof(value.text) - 1, 'x');
+        return value;
+    }();
+    LoggerGate worker;
+    LoggerGate admitted;
+    LoggerGate closed(true);
+    // Use the publication gate so the first write is queued while its
+    // producer remains in flight. The large record forces a buffered write.
+    const LoggerHookScope hooks{{LoggerTestPoint::BeforeVisit, worker},
+                                {LoggerTestPoint::Published, admitted},
+                                {LoggerTestPoint::AdmissionClosed, closed}};
+    AsyncLogger<2, LoggerTestHooks> logger("/dev/full");
+    EXPECT_TRUE(worker.wait_until_reached());
+    auto producer = std::async(std::launch::async, [&] {
+        return logger.log_result(LogLevel::Info, format.text);
+    });
+    EXPECT_TRUE(admitted.wait_until_reached());
+    auto stop = std::async(std::launch::async, [&] { logger.stop(); });
+    EXPECT_TRUE(closed.wait_until_reached());
+    worker.release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto status = logger.log_result(LogLevel::Info, "shutdown probe");
+    while (status == LogSubmission::Stopped && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        status = logger.log_result(LogLevel::Info, "shutdown probe");
+    }
+    EXPECT_EQ(status, LogSubmission::Failed);
+    EXPECT_EQ(stop.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    admitted.release();
+    EXPECT_EQ(producer.get(), LogSubmission::Accepted);
+    EXPECT_THROW(stop.get(), std::ios_base::failure);
+    EXPECT_EQ(logger.dropped_count(), 0U);
+}
+#endif
+
+struct OverloadResults {
+    std::bitset<100'000> accepted;
+    unsigned full = 0;
+    unsigned stopped = 0;
+};
+
+TEST(AsyncLoggerStressTest, AccountsForFourProducerOverloadWithConcurrentFlushAndStop) {
+    constexpr unsigned producers = 4;
+    constexpr unsigned attempts = 100'000;
+    constexpr unsigned checkpoint = 25'000;
+    const LogTestDirectory output;
+    LoggerGate closed(true);
+    std::array<LoggerGate, producers> admitted{};
+    const LoggerHookScope hooks{{LoggerTestPoint::AdmissionClosed, closed}};
+    AsyncLogger<8, LoggerTestHooks> logger(output.file);
+    std::promise<bool> start;
+    const auto ready = start.get_future().share();
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(75);
+    std::array<std::future<OverloadResults>, producers> tasks;
+    try {
+        for (unsigned i = 0; i < producers; ++i) {
+            tasks[i] = std::async(std::launch::async, [&, i] {
+                OverloadResults results;
+                if (!ready.get() || !logger.prepare_producer()) {
+                    return results;
+                }
+                for (unsigned sequence = 0; sequence < attempts; ++sequence) {
+                    if (Clock::now() >= deadline) {
+                        throw std::runtime_error("Logger producer missed deadline");
+                    }
+                    if (sequence == checkpoint) {
+                        LoggerTestHooks::admission_pause = &admitted[i];
+                    }
+                    const auto result = logger.log_result(LogLevel::Info, "{} {} {}", i, sequence,
+                                                          i * attempts + sequence);
+                    LoggerTestHooks::admission_pause = nullptr;
+                    switch (result) {
+                    case LogSubmission::Accepted: results.accepted.set(sequence); break;
+                    case LogSubmission::Full: ++results.full; break;
+                    case LogSubmission::Stopped: ++results.stopped; break;
+                    case LogSubmission::Failed: throw std::runtime_error("Logger output failed");
+                    }
+                }
+                return results;
+            });
+        }
+    } catch (...) {
+        start.set_value(false);
+        throw;
+    }
+    start.set_value(true);
+    auto flush = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 4; ++i) {
+            logger.flush();
+        }
+    });
+    // Hold all four in a log call until explicit stop closes admission.
+    for (auto& gate : admitted) {
+        EXPECT_TRUE(gate.wait_until_reached());
+    }
+    auto stop = std::async(std::launch::async, [&] { logger.stop(); });
+    EXPECT_TRUE(closed.wait_until_reached());
+    for (auto& gate : admitted) {
+        gate.release();
+    }
+    EXPECT_NO_THROW(stop.get());
+    EXPECT_NO_THROW(flush.get());
+    std::array<OverloadResults, producers> submitted{};
+    for (unsigned i = 0; i < producers; ++i) {
+        submitted[i] = tasks[i].get();
+    }
+
+    std::ifstream file(output.file);
+    ASSERT_TRUE(file.is_open());
+    std::array<std::bitset<attempts>, producers> seen{};
+    std::array<int, producers> last{-1, -1, -1, -1};
+    std::size_t lines = 0;
+    std::size_t invalid = 0;
+    std::size_t duplicates = 0;
+    bool fifo = true;
+    std::string line;
+    while (std::getline(file, line)) {
+        ++lines;
+        RecordView record;
+        unsigned id = 0;
+        unsigned sequence = 0;
+        unsigned payload = 0;
+        if (!parse_record(line, record) || record.level != "INFO" ||
+            !parse_producer_message(record.message, id, sequence, payload) ||
+            id >= producers || sequence >= attempts || !submitted[id].accepted[sequence] ||
+            payload != id * attempts + sequence) {
+            ++invalid;
+            continue;
+        }
+        duplicates += seen[id][sequence];
+        seen[id].set(sequence);
+        fifo &= static_cast<int>(sequence) > last[id];
+        last[id] = static_cast<int>(sequence);
+    }
+    std::size_t full = 0;
+    std::size_t stopped = 0;
+    std::size_t accepted = 0;
+    std::size_t missing = 0;
+    for (unsigned i = 0; i < producers; ++i) {
+        const auto count = submitted[i].accepted.count();
+        EXPECT_EQ(count + submitted[i].full + submitted[i].stopped, attempts);
+        EXPECT_GT(count, 0U);
+        EXPECT_EQ(submitted[i].stopped, attempts - checkpoint - 1);
+        const auto absent = (submitted[i].accepted & ~seen[i]).count();
+        missing += absent;
+        full += submitted[i].full;
+        stopped += submitted[i].stopped;
+        accepted += count;
+        std::cout << "overload producer=" << i << " attempts=" << attempts
+                  << " accepted=" << count << " full=" << submitted[i].full
+                  << " stopped=" << submitted[i].stopped << " parsed=" << seen[i].count()
+                  << " missing=" << absent << '\n';
+    }
+    std::cout << "overload total attempts=" << producers * attempts << " accepted=" << accepted
+              << " full=" << full << " stopped=" << stopped << " parsed=" << lines
+              << " missing=" << missing << " duplicates=" << duplicates
+              << " invalid=" << invalid << " fifo=" << fifo << '\n';
+    EXPECT_TRUE(file.eof());
+    EXPECT_EQ(lines, accepted);
+    EXPECT_EQ(invalid, 0U);
+    EXPECT_EQ(duplicates, 0U);
+    EXPECT_EQ(missing, 0U);
+    EXPECT_TRUE(fifo);
+    EXPECT_GT(full, 0U);
+    EXPECT_EQ(logger.dropped_count(), full);
 }
 
 }  // namespace

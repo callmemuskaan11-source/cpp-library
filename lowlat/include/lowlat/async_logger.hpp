@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -263,7 +264,7 @@ bool visit_log_queues(const Queues& queues, Consume&& consume) {
     LogEntry entry;
     for (auto* queue : queues) {
         for (std::size_t count = 0; count < batch_limit && queue->try_pop(entry); ++count) {
-            consume(entry);
+            consume(*queue, entry);
             processed = true;
         }
     }
@@ -272,22 +273,71 @@ bool visit_log_queues(const Queues& queues, Consume&& consume) {
 
 }  // namespace detail
 
-// One SPSC queue per producer thread and one worker. Quiesce and synchronize
-// with every producer before stop() or destruction starts. Registration and
-// submission must not overlap shutdown. Calls to stop() must be sequential.
-// The logger and borrowed format strings must outlive consumption.
-template <std::size_t Capacity = 1024>
+enum class LogSubmission : std::uint8_t { Accepted, Full, Stopped, Failed };
+
+namespace detail {
+// Only explicitly instantiated test policies observe these points.
+enum class LoggerTestPoint { Admitted, Published, BeforeVisit, FlushRequested, AdmissionClosed };
+}  // namespace detail
+
+// One SPSC queue per producer and one worker. Explicit stop() and flush()
+// may overlap submissions. Before destroying the logger, synchronize with
+// all callers. Borrowed format strings must remain valid through consumption.
+template <std::size_t Capacity = 1024, typename TestHooks = void>
 class AsyncLogger {
     static_assert(Capacity != 0 && (Capacity & (Capacity - 1)) == 0,
                   "Producer queue capacity must be a nonzero power of two");
-    static_assert(std::atomic<bool>::is_always_lock_free, "Logger flags must be lock-free");
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+                  "Logger admission and counters must be lock-free");
 
     using Queue = SpscRingBufferCached<LogEntry, Capacity>;
-    using Registrations = std::unordered_map<std::uint64_t, Queue*>;
+
+    struct alignas(kCacheLine) ProducerCounters {
+        std::atomic<std::uint64_t> accepted{0};
+        std::atomic<std::uint64_t> dropped{0};
+    };
+
+    struct ProducerState {
+        Queue queue;
+        ProducerCounters producer;
+        // Only the worker reads and writes processed. Keep it off the line
+        // written by the producer and off the queue's index lines.
+        alignas(kCacheLine) std::uint64_t processed = 0;
+
+        bool try_pop(LogEntry& entry) noexcept { return queue.try_pop(entry); }
+    };
+
+    struct FlushTarget {
+        ProducerState* producer;
+        std::uint64_t accepted;
+    };
+
+    using Registrations = std::unordered_map<std::uint64_t, ProducerState*>;
+    static constexpr auto kClosed = std::uint64_t{1} << 63;
+    static constexpr auto kFailed = std::uint64_t{1} << 62;
+    static constexpr auto kActive = kFailed - 1;
+
+    class Admission {
+    public:
+        explicit Admission(AsyncLogger& owner) : owner_(owner), result_(owner.enter()) {}
+        Admission(const Admission&) = delete;
+        Admission& operator=(const Admission&) = delete;
+        ~Admission() {
+            if (result_ == LogSubmission::Accepted) {
+                // Publish this call's queue/registry changes, and acquire the
+                // preceding gate RMW so the final zero includes all calls.
+                owner_.admission_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        LogSubmission result() const noexcept { return result_; }
+
+    private:
+        AsyncLogger& owner_;
+        LogSubmission result_;
+    };
 
 public:
-    // Open synchronously in truncate mode. Ownership of the buffered stream
-    // moves to the worker, which flushes and closes it on normal shutdown.
+    // Open synchronously in truncate mode. The worker owns the buffered stream.
     explicit AsyncLogger(const std::filesystem::path& path) {
         std::ofstream output;
         output.imbue(std::locale::classic());
@@ -311,77 +361,165 @@ public:
         }
     }
 
-    // Cold preparation for the calling thread. Repeated calls reuse its queue.
-    // Allocation and registration errors propagate. There is no fixed producer
-    // limit; queues, including those of exited threads, are retained until
-    // logger destruction.
+    // Cold preparation for the calling thread. Allocation errors propagate.
+    // Queues, including those of exited threads, remain until destruction.
     bool prepare_producer() {
-        if (!accepting()) {
+        const Admission admission(*this);
+        if (admission.result() != LogSubmission::Accepted) {
             return false;
         }
-        static_cast<void>(producer_queue());
+        static_cast<void>(producer_state());
         return true;
     }
 
-    // Diagnostic count of published queues, including those of exited threads.
     std::size_t registered_producers() const noexcept {
-        // The count is descriptive and does not grant access to the registry.
+        // A descriptive count only; no access to the registry is granted.
         return published_count_.load(std::memory_order_relaxed);
     }
 
-    // First submission may throw while registering. An established producer
-    // looks up its queue and attempts one push without a registry lock or
-    // allocation. Full, stopped, and observed worker failures return false.
-    // Acceptance means queued. The clock has platform-dependent timing costs.
+    // Saturating sum of full-queue attempts. Live reads can mix observations
+    // from different producers. Counts are exact after quiescence up to
+    // UINT64_MAX and are retained after stop().
+    std::uint64_t dropped_count() const {
+        const std::lock_guard<std::mutex> lock(registry_mutex_);
+        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t total = 0;
+        for (const auto& producer : producers_) {
+            // Statistics only; no other state is published through this count.
+            const auto count = producer->producer.dropped.load(std::memory_order_relaxed);
+            total += count > max - total ? max - total : count;
+        }
+        return total;
+    }
+
+    // A single drop-newest queue attempt. Exceptions from cold registration
+    // (or exhaustion of the 64-bit accepted sequence) propagate, without
+    // counting as drops. Acceptance means queued. Clock costs are platform-dependent.
+    template <std::size_t N, typename... Args>
+    LogSubmission log_result(LogLevel level, const char (&format)[N], Args&&... args) {
+        const Admission admission(*this);
+        if (admission.result() != LogSubmission::Accepted) {
+            return admission.result();
+        }
+        test_point(detail::LoggerTestPoint::Admitted);
+        auto& state = producer_state();
+        // Single writer. This reads only the producer's own sequence.
+        const auto accepted = state.producer.accepted.load(std::memory_order_relaxed);
+        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+        if (accepted == max) {
+            throw std::overflow_error("AsyncLogger producer sequence exhausted");
+        }
+        if (!state.queue.try_push(make_log_entry(level, format, std::forward<Args>(args)...))) {
+            // Only this producer writes dropped. Concurrent readers need
+            // atomicity, but the statistic publishes no other data.
+            const auto dropped = state.producer.dropped.load(std::memory_order_relaxed);
+            if (dropped != max) {
+                state.producer.dropped.store(dropped + 1, std::memory_order_relaxed);
+            }
+            return LogSubmission::Full;
+        }
+        test_point(detail::LoggerTestPoint::Published);
+        // The flush target is published only after successful queue publication.
+        state.producer.accepted.store(accepted + 1, std::memory_order_release);
+        return LogSubmission::Accepted;
+    }
+
+    template <std::size_t N, typename... Args>
+    LogSubmission log_result(LogLevel, const char (&&)[N], Args&&...) = delete;
+
     template <std::size_t N, typename... Args>
     bool log(LogLevel level, const char (&format)[N], Args&&... args) {
-        if (!accepting()) {
-            return false;
-        }
-        auto& queue = producer_queue();
-        return queue.try_push(make_log_entry(level, format, std::forward<Args>(args)...));
+        return log_result(level, format, std::forward<Args>(args)...) == LogSubmission::Accepted;
     }
 
     template <std::size_t N, typename... Args>
     bool log(LogLevel, const char (&&)[N], Args&&...) = delete;
 
-    // Drain, flush, and join. Repeated calls report the same worker exception
-    // if output failed. Accepted entries may be lost after such a failure.
-    void stop() {
-        finish();
-        if (failure_) {
-            failure_reported_ = true;
-            std::rethrow_exception(failure_);
+    // Snapshot per-producer targets and have the worker flush the stream
+    // when they are met. Overlapping calls may be included in the snapshot;
+    // registrations after the membership snapshot are outside its targets.
+    // Stream flush does not provide physical disk durability.
+    void flush() {
+        const std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        if (!worker_.joinable()) {
+            report_failure();  // Joining already synchronized with the worker.
+            return;
         }
+
+        std::unique_lock<std::mutex> request(flush_mutex_);
+        report_failure();
+        // Acquire completed admission releases before taking the targets.
+        // This RMW preserves the gate flags and in-flight count.
+        admission_.fetch_or(0, std::memory_order_acq_rel);
+        {
+            const std::lock_guard<std::mutex> registry(registry_mutex_);
+            flush_targets_.clear();
+            flush_targets_.reserve(producers_.size());
+            for (const auto& producer : producers_) {
+                // Acquire each published sequence after its queue push.
+                const auto target = producer->producer.accepted.load(std::memory_order_acquire);
+                flush_targets_.push_back({producer.get(), target});
+            }
+        }
+        flush_pending_ = true;
+        test_point(detail::LoggerTestPoint::FlushRequested);
+        flush_done_.wait(request, [this] { return !flush_pending_ || failure_ != nullptr; });
+        report_failure();
+    }
+
+    // Serialize with other stop and flush callers. On success, all admitted
+    // successful submissions have been written, flushed, and the file closed.
+    // After failure, accepted entries may be lost and callers see the original error.
+    void stop() {
+        const std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        finish();
+        report_failure();
     }
 
 private:
-    bool accepting() const noexcept {
-        // Shutdown is ordered after producer quiescence. Failure is only a
-        // rejection flag here; the exception is published by joining.
-        return !stop_requested_.load(std::memory_order_relaxed) &&
-               !failed_.load(std::memory_order_relaxed);
+    static void test_point(detail::LoggerTestPoint point) noexcept {
+        if constexpr (!std::is_void_v<TestHooks>) {
+            TestHooks::at(point);
+        }
     }
 
-    Queue& producer_queue() {
+    LogSubmission enter() {
+        // A relaxed initial observation is speculative; the successful CAS
+        // orders the increment with closure in the gate's modification order.
+        auto state = admission_.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((state & kClosed) != 0) {
+                return (state & kFailed) != 0 ? LogSubmission::Failed : LogSubmission::Stopped;
+            }
+            if ((state & kActive) == kActive) {
+                throw std::overflow_error("AsyncLogger admission count exhausted");
+            }
+            // Acq_rel keeps all successful gate RMWs in one happens-before
+            // chain. On failure, only the new bits are needed to retry.
+            if (admission_.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+                return LogSubmission::Accepted;
+            }
+        }
+    }
+
+    ProducerState& producer_state() {
         // Borrowed pointers only. TLS destruction never calls into a logger.
-        // Entries can outlive their queues but are only read on a matching,
-        // non-reused logger identity while that logger is alive.
+        // The non-reused identity prevents reading an old queue pointer.
         static thread_local Registrations registrations;
         const auto found = registrations.find(identity_);
         if (found != registrations.end()) {
             return *found->second;
         }
 
-        auto queue = std::make_unique<Queue>();
-        auto* const address = queue.get();
+        auto producer = std::make_unique<ProducerState>();
+        auto* const address = producer.get();
         const auto cached = registrations.emplace(identity_, nullptr).first;
         try {
             const std::lock_guard<std::mutex> lock(registry_mutex_);
-            queues_.push_back(std::move(queue));
-            // Publish the initialized addition. The mutex protects the vector
-            // itself; the count lets the worker skip an unchanged snapshot.
-            published_count_.store(queues_.size(), std::memory_order_release);
+            producers_.push_back(std::move(producer));
+            // Publish the initialized addition; the mutex protects the vector.
+            published_count_.store(producers_.size(), std::memory_order_release);
         } catch (...) {
             registrations.erase(cached);
             throw;
@@ -390,31 +528,56 @@ private:
         return *address;
     }
 
-    void refresh_snapshot(std::vector<Queue*>& snapshot) {
+    void refresh_snapshot(std::vector<ProducerState*>& snapshot) {
         // Acquire the registration publication before refreshing membership.
         if (published_count_.load(std::memory_order_acquire) != snapshot.size()) {
             const std::lock_guard<std::mutex> lock(registry_mutex_);
-            for (std::size_t i = snapshot.size(); i < queues_.size(); ++i) {
-                snapshot.push_back(queues_[i].get());
+            for (std::size_t i = snapshot.size(); i < producers_.size(); ++i) {
+                snapshot.push_back(producers_[i].get());
             }
         }
     }
 
-    static void write_entry(std::ostream& output, const LogEntry& entry) {
-        output << '[' << entry.timestamp_ns << "] [" << to_string(entry.level) << "] "
-               << format_log_message(entry) << '\n';
+    void service_flush(std::ostream& output) {
+        {
+            const std::lock_guard<std::mutex> lock(flush_mutex_);
+            if (!flush_pending_) {
+                return;
+            }
+            for (const auto& target : flush_targets_) {
+                if (target.producer->processed < target.accepted) {
+                    return;
+                }
+            }
+        }
+        output.flush();
+        {
+            const std::lock_guard<std::mutex> lock(flush_mutex_);
+            flush_pending_ = false;
+        }
+        flush_done_.notify_one();
     }
 
     void consume(std::ofstream& output) noexcept {
         try {
             constexpr auto idle_delay = std::chrono::microseconds(100);
-            std::vector<Queue*> snapshot;
-            const auto write = [&](const LogEntry& entry) { write_entry(output, entry); };
-            // Acquire the owner's release so final-drain pops observe all
-            // publications from all already quiesced producers.
-            while (!stop_requested_.load(std::memory_order_acquire)) {
+            std::vector<ProducerState*> snapshot;
+            const auto write = [&](ProducerState& producer, const LogEntry& entry) {
+                output << '[' << entry.timestamp_ns << "] [" << to_string(entry.level) << "] "
+                       << format_log_message(entry) << '\n';
+                ++producer.processed;
+            };
+            for (;;) {
+                test_point(detail::LoggerTestPoint::BeforeVisit);
+                // The closed, zero-active state acquires the chained releases
+                // of every admitted call before selecting final membership.
+                if ((admission_.load(std::memory_order_acquire) & (kClosed | kActive)) == kClosed) {
+                    break;
+                }
                 refresh_snapshot(snapshot);
-                if (!detail::visit_log_queues(snapshot, write)) {
+                const bool processed = detail::visit_log_queues(snapshot, write);
+                service_flush(output);
+                if (!processed) {
                     std::this_thread::sleep_for(idle_delay);
                 }
             }
@@ -423,32 +586,63 @@ private:
             output.flush();
             output.close();
         } catch (...) {
-            failure_ = std::current_exception();
-            // Only the boolean is consumed before join; no data publication
-            // depends on this store.
-            failed_.store(true, std::memory_order_relaxed);
+            {
+                const std::lock_guard<std::mutex> lock(flush_mutex_);
+                failure_ = std::current_exception();
+                // Reject further admissions without discarding the active
+                // count; keep this RMW in the admission synchronization chain.
+                admission_.fetch_or(kClosed | kFailed, std::memory_order_acq_rel);
+            }
+            flush_done_.notify_one();
         }
     }
 
+    // Called by a lifecycle-lock holder or the externally synchronized destructor.
     void finish() noexcept {
-        if (worker_.joinable()) {
-            // Publish producer quiescence to the worker's final drain.
-            stop_requested_.store(true, std::memory_order_release);
-            worker_.join();
+        if (!worker_.joinable()) {
+            return;
+        }
+        // Atomically close admission while preserving already admitted calls.
+        admission_.fetch_or(kClosed, std::memory_order_acq_rel);
+        test_point(detail::LoggerTestPoint::AdmissionClosed);
+        // Also settle calls if the worker has already exited with an error.
+        while ((admission_.load(std::memory_order_acquire) & kActive) != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        worker_.join();
+    }
+
+    // Access under flush_mutex_, or after join. The lifecycle mutex serializes
+    // public reporters; destruction is externally synchronized.
+    void report_failure() {
+        if (failure_) {
+            failure_reported_ = true;
+            std::rethrow_exception(failure_);
         }
     }
 
-    const std::uint64_t identity_ = detail::next_logger_identity();
-    std::mutex registry_mutex_;
-    std::vector<std::unique_ptr<Queue>> queues_;
+    // Shared hot RMWs have a dedicated line and do not invalidate the cold
+    // registry, request, or join state.
+    alignas(kCacheLine) std::atomic<std::uint64_t> admission_{0};
+    alignas(kCacheLine) mutable std::mutex registry_mutex_;
+    std::vector<std::unique_ptr<ProducerState>> producers_;
     std::atomic<std::size_t> published_count_{0};
-    // Both flags are written only on cold lifecycle transitions. Keep them
-    // compact; the queue already separates its hot producer/consumer indices.
-    std::atomic<bool> stop_requested_{false};
-    std::atomic<bool> failed_{false};
+    const std::uint64_t identity_ = detail::next_logger_identity();
+    std::mutex lifecycle_mutex_;
+    std::mutex flush_mutex_;
+    std::condition_variable flush_done_;
+    std::vector<FlushTarget> flush_targets_;
+    bool flush_pending_ = false;
     std::exception_ptr failure_;
-    bool failure_reported_ = false;  // Only the lifecycle owner accesses this.
+    bool failure_reported_ = false;
     std::thread worker_;
 };
 
 }  // namespace lowlat
+
+// The format is part of __VA_ARGS__, which is always nonempty in C++17.
+// Each expression appears once and the boolean submission result is preserved.
+#define LOG_DEBUG(logger, ...) ((logger).log(::lowlat::LogLevel::Debug, __VA_ARGS__))
+#define LOG_INFO(logger, ...) ((logger).log(::lowlat::LogLevel::Info, __VA_ARGS__))
+#define LOG_WARN(logger, ...) ((logger).log(::lowlat::LogLevel::Warn, __VA_ARGS__))
+#define LOG_ERROR(logger, ...) ((logger).log(::lowlat::LogLevel::Error, __VA_ARGS__))
