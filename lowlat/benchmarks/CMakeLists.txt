@@ -16,3 +16,6 @@ FetchContent_MakeAvailable(googlebenchmark)
 find_package(Threads REQUIRED)
 add_executable(bench_spsc bench_spsc.cpp)
 target_link_libraries(bench_spsc PRIVATE lowlat benchmark::benchmark Threads::Threads)
+
+add_executable(bench_pool bench_pool.cpp)
+target_link_libraries(bench_pool PRIVATE lowlat benchmark::benchmark)
