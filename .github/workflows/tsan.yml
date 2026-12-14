@@ -73,23 +73,78 @@ jobs:
       - name: Build the complete test suite
         run: cmake --build build-tsan --parallel 2 2>&1 | tee tsan-logs/build.log
 
-      - name: Run and verify all 132 tests
+      - name: Discover, run, and verify the TSan suite
         run: |
+          ctest --test-dir build-tsan --show-only=json-v1 \
+            > tsan-logs/discovered-tests.json 2> tsan-logs/discovery.log
+
           ctest --test-dir build-tsan --output-on-failure --no-tests=error \
             --output-junit "$PWD/tsan-logs/ctest.xml" \
             2>&1 | tee tsan-logs/ctest.log
 
           python3 - <<'PY' 2>&1 | tee tsan-logs/verification.log
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
           import xml.etree.ElementTree as ET
 
+          clang = os.environ["CXX"] == "clang++-18"
+          expected_count = 129 if clang else 132
+          tests = json.loads(Path("tsan-logs/discovered-tests.json").read_text())["tests"]
+          if len(tests) != expected_count:
+              raise SystemExit(f"Expected {expected_count} registered tests, found {len(tests)}")
+          filters = {
+              arg.removeprefix("--gtest_filter=")
+              for test in tests
+              for arg in test["command"]
+              if arg.startswith("--gtest_filter=")
+          }
+          if len(filters) != expected_count:
+              raise SystemExit("Expected one distinct GoogleTest case per CTest registration")
+
+          transfers = {
+              "TransfersTenMillionIntegers", "ReusesSingleSlot",
+              "ProducerLeadForcesFullQueue", "ConsumerLeadForcesEmptyQueue",
+              "PublishesEveryPayloadField", "TransfersMoveOnlyOwnership",
+              "BalancesNonTrivialObjectLifetimes", "ObservesQueueDuringTransfer",
+          }
+          required = {f"MutexRingBufferStressTest.{case}" for case in transfers}
+          required.update({
+              "SpscStressTest.ModelsUnsignedRolloverWithEightBitCounters",
+              "SpscStressTest.ModelsCachedBoundariesAcrossEightBitRollover",
+          })
+          for variant in ("V1", "V2", "V3"):
+              required.update(
+                  f"SpscStressTest/{variant}.{case}"
+                  for case in transfers | {"WrapsAtMultipleCapacities"}
+              )
+              required.add(f"SpscRingBufferTest/{variant}.TransfersEveryValueInOrderAcrossTwoThreads")
+          if missing := required - filters:
+              raise SystemExit(f"Missing concurrency or rollover tests: {sorted(missing)}")
+
+          allocations = {
+              "LatencyHistogramAllocationTest.DetectsIntentionalAllocation",
+              "LatencyHistogramAllocationTest.RecordsOneMillionSamplesWithoutAllocations",
+              "LatencyHistogramAllocationTest.QueriesMergeAndResetDoNotAllocate",
+          }
+          registered = {case for case in filters if case.startswith("LatencyHistogramAllocationTest.")}
+          if registered != (set() if clang else allocations):
+              raise SystemExit(f"Unexpected allocation-test registrations: {sorted(registered)}")
+          if clang:
+              print("Clang TSan intentionally excludes these 3 allocation-counting cases:")
+              print(*sorted(allocations), sep="\n")
+
           cases = list(ET.parse("tsan-logs/ctest.xml").iter("testcase"))
-          if len(cases) != 132 or any(
-              case.find(tag) is not None
+          if Counter(case.attrib["name"] for case in cases) != Counter(test["name"] for test in tests):
+              raise SystemExit("JUnit results do not match the discovered CTest registrations")
+          if any(
+              case.get("status") != "run"
+              or any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
               for case in cases
-              for tag in ("failure", "error", "skipped")
           ):
-              raise SystemExit(f"Expected 132 passing tests with no skips; found {len(cases)} records")
-          print("Verified all 132 tests passed under ThreadSanitizer.")
+              raise SystemExit("JUnit reports a failed, skipped, or unexecuted test")
+          print(f"Verified all {expected_count} tests passed under ThreadSanitizer.")
           PY
 
       - name: Upload TSan logs
