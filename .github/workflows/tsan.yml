@@ -90,7 +90,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           clang = os.environ["CXX"] == "clang++-18"
-          expected_count = 143 if clang else 146
+          expected_count = 149 if clang else 152
           tests = json.loads(Path("tsan-logs/discovered-tests.json").read_text())["tests"]
           if len(tests) != expected_count:
               raise SystemExit(f"Expected {expected_count} registered tests, found {len(tests)}")
@@ -114,6 +114,14 @@ jobs:
               "SpscStressTest.ModelsUnsignedRolloverWithEightBitCounters",
               "SpscStressTest.ModelsCachedBoundariesAcrossEightBitRollover",
           })
+          required.update(f"MemoryPoolDeathTest.{case}" for case in (
+              "RejectsDoubleFreeBeforeReuse",
+              "RejectsPointerFromAnotherPool",
+              "RejectsStackPointer",
+              "RejectsHeapPointer",
+              "RejectsInteriorAddress",
+              "RejectsFreeSlotWhileNeighborsAreOccupied",
+          ))
           for variant in ("V1", "V2", "V3"):
               required.update(
                   f"SpscStressTest/{variant}.{case}"
@@ -121,7 +129,7 @@ jobs:
               )
               required.add(f"SpscRingBufferTest/{variant}.TransfersEveryValueInOrderAcrossTwoThreads")
           if missing := required - filters:
-              raise SystemExit(f"Missing concurrency or rollover tests: {sorted(missing)}")
+              raise SystemExit(f"Missing concurrency, rollover, or pool death tests: {sorted(missing)}")
 
           allocations = {
               "LatencyHistogramAllocationTest.DetectsIntentionalAllocation",

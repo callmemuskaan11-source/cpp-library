@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -24,6 +25,78 @@ static_assert(!std::is_move_assignable_v<Pool>);
 static_assert(noexcept(std::declval<const Pool&>().available()));
 static_assert(noexcept(std::declval<Pool&>().create(1)));
 static_assert(noexcept(std::declval<Pool&>().destroy(nullptr)));
+
+#if !defined(NDEBUG) && defined(GTEST_HAS_DEATH_TEST)
+class MemoryPoolDeathTest : public testing::Test {
+protected:
+    void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+};
+
+// Require the pool's assertion diagnostic as well as the expected exit.
+// Sanitizer reports, including the CI TSan exit code 66, must fail the test.
+#if defined(__linux__)
+using testing::KilledBySignal;
+#define EXPECT_POOL_ASSERT(statement, diagnostic) \
+    EXPECT_EXIT(statement, KilledBySignal(SIGABRT), diagnostic)
+#else
+#define EXPECT_POOL_ASSERT(statement, diagnostic) EXPECT_DEATH(statement, diagnostic)
+#endif
+
+TEST_F(MemoryPoolDeathTest, RejectsDoubleFreeBeforeReuse) {
+    Pool pool;
+    auto* value = pool.create(17);
+    ASSERT_NE(value, nullptr);
+    pool.destroy(value);
+    EXPECT_POOL_ASSERT(pool.destroy(value), "slot is free");
+}
+
+TEST_F(MemoryPoolDeathTest, RejectsPointerFromAnotherPool) {
+    Pool pool;
+    Pool other;
+    auto* value = other.create(17);
+    ASSERT_NE(value, nullptr);
+    EXPECT_POOL_ASSERT(pool.destroy(value), "pointer is not a slot start in this pool");
+}
+
+TEST_F(MemoryPoolDeathTest, RejectsStackPointer) {
+    Pool pool;
+    int value = 17;
+    EXPECT_POOL_ASSERT(pool.destroy(&value), "pointer is not a slot start in this pool");
+}
+
+TEST_F(MemoryPoolDeathTest, RejectsHeapPointer) {
+    Pool pool;
+    auto value = std::make_unique<int>(17);
+    EXPECT_POOL_ASSERT(pool.destroy(value.get()), "pointer is not a slot start in this pool");
+}
+
+TEST_F(MemoryPoolDeathTest, RejectsInteriorAddress) {
+    struct Bytes {
+        char data[8];
+    };
+    static_assert(alignof(Bytes) == 1);
+    MemoryPool<Bytes, 2> pool;
+    auto* value = pool.create();
+    ASSERT_NE(value, nullptr);
+    // The byte is inside a live object. The resulting pointer is only
+    // compared as an address by the pool and is never dereferenced.
+    auto* interior = reinterpret_cast<Bytes*>(&value->data[1]);
+    EXPECT_POOL_ASSERT(pool.destroy(interior), "pointer is not a slot start in this pool");
+}
+
+TEST_F(MemoryPoolDeathTest, RejectsFreeSlotWhileNeighborsAreOccupied) {
+    Pool pool;
+    ASSERT_NE(pool.create(1), nullptr);
+    auto* middle = pool.create(2);
+    ASSERT_NE(middle, nullptr);
+    ASSERT_NE(pool.create(3), nullptr);
+    pool.destroy(middle);
+    EXPECT_EQ(pool.available(), 1U);
+    EXPECT_POOL_ASSERT(pool.destroy(middle), "slot is free");
+}
+
+#undef EXPECT_POOL_ASSERT
+#endif
 
 TEST(MemoryPoolTest, TracksAvailableSlotsAndIgnoresNullptr) {
     Pool pool;

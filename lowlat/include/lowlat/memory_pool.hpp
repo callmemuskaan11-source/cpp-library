@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bitset>
+#include <cassert>
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -12,6 +13,8 @@ namespace lowlat {
 // Single-threaded pool. Constructors and destructors of T must not call
 // back into the same pool, including during pool teardown. Element operations
 // may allocate or block.
+// Use consistent NDEBUG settings across translation units that instantiate
+// the same pool template specialization.
 template <typename T, std::size_t N>
 class MemoryPool {
     static_assert(N > 0, "MemoryPool capacity must be greater than zero");
@@ -86,17 +89,28 @@ public:
 
     // nullptr is a no-op. Any other pointer must denote a currently live
     // object returned by this pool. Foreign, stale, and already-destroyed
-    // pointers violate this precondition.
+    // pointers violate this precondition, including in Release. Debug builds
+    // assert on invalid slot addresses and valid slots that are currently
+    // free. A reused address cannot identify an earlier object lifetime
+    // through a raw pointer. That requires a generation-tagged handle.
     void destroy(T* ptr) noexcept {
         if (ptr == nullptr) {
             return;
         }
 
-        // A union and its member are pointer-interconvertible. The recovered
-        // Slot* denotes an element of slots_, so subtracting its base is valid.
+#ifndef NDEBUG
+        const std::size_t index = debug_slot_index(ptr);
+        assert(index < N && "MemoryPool::destroy: pointer is not a slot start in this pool");
+        assert(occupied_[index] && "MemoryPool::destroy: slot is free (possible double free)");
+        Slot* slot = &slots_[index];
+#else
+        // The precondition ensures ptr denotes a member of a slot in this
+        // array. The union and member are pointer-interconvertible.
         auto* slot = const_cast<Slot*>(reinterpret_cast<const volatile Slot*>(ptr));
-        ptr->~T();
-        occupied_[slot - slots_] = false;
+        const auto index = slot - slots_;
+#endif
+        slot->value.~T();
+        occupied_[index] = false;
         release(slot);
     }
 
@@ -105,6 +119,19 @@ public:
     }
 
 private:
+#ifndef NDEBUG
+    // Compare only addresses of union objects. No member lifetime inspection
+    // or arithmetic on the candidate address is needed. Debug cost is O(N).
+    std::size_t debug_slot_index(const volatile void* candidate) const noexcept {
+        for (std::size_t i = 0; i < N; ++i) {
+            if (candidate == static_cast<const volatile void*>(&slots_[i])) {
+                return i;
+            }
+        }
+        return N;
+    }
+#endif
+
     void release(Slot* slot) noexcept {
         slot->link_to(free_head_);
         free_head_ = slot;
