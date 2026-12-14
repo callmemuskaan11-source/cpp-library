@@ -1,0 +1,32 @@
+Batched timer calls (1000000 calls per run)
+Run 1: 20895495 ns total, 20.895 ns/call
+Run 2: 21777758 ns total, 21.778 ns/call
+Run 3: 20377664 ns total, 20.378 ns/call
+Run 4: 20754584 ns total, 20.755 ns/call
+Run 5: 21682659 ns total, 21.683 ns/call
+Run 6: 20539134 ns total, 20.539 ns/call
+Run 7: 20785845 ns total, 20.786 ns/call
+Run 8: 21594790 ns total, 21.595 ns/call
+Run 9: 20522612 ns total, 20.523 ns/call
+Run 10: 20727265 ns total, 20.727 ns/call
+Run 11: 21721243 ns total, 21.721 ns/call
+Run 12: 21048327 ns total, 21.048 ns/call
+Run 13: 21629525 ns total, 21.630 ns/call
+Run 14: 22517983 ns total, 22.518 ns/call
+Run 15: 20556501 ns total, 20.557 ns/call
+Run 16: 20841327 ns total, 20.841 ns/call
+Run 17: 20393342 ns total, 20.393 ns/call
+Run 18: 20540355 ns total, 20.540 ns/call
+Run 19: 20885543 ns total, 20.886 ns/call
+Run 20: 20779274 ns total, 20.779 ns/call
+
+Per-run averages (ns/call)
+Min: 20.378
+Median: 20.814
+Mean: 21.029
+Max: 22.518
+
+Consecutive timestamp differences (1000000 samples)
+p50: 0 ns
+p99: 94 ns
+p99.9: 94 ns

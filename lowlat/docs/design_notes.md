@@ -583,3 +583,327 @@ Only one producer and one consumer may operate on each queue.
 | TSan stress verification | PASS | Hosted Clang TSan passed all 129 registered cases, including every queue stress case. |
 | Throughput and latency measurements for V1, V2, and V3 | PASS | Five measured runs per workload and implementation, plus the mutex reference. |
 | Combined README completion criterion | PASS | ASan, UBSan, and hosted Clang TSan passed. Throughput and latency measurements for V1, V2, and V3 are preserved. |
+
+# Stage 4 — Fixed-size memory pool
+
+## Architecture and public API
+
+`MemoryPool<T, N>` serves repeated object creation and destruction from
+`N` contiguous inline slots. Capacity must be positive and can be any
+representable size supported by the object layout. The pool owns an
+intrusive free list. Each free slot stores the pointer to the next free slot
+in the same union that holds `T` when occupied. The pool keeps a free-list
+head, an occupancy bitmap for live objects, and an available-slot counter.
+
+| Operation | Contract |
+|---|---|
+| `template <typename... Args> T* create(Args&&... args)` | Pop the free-list head and construct a `T` using perfect forwarding. Return `nullptr` on exhaustion before invoking a constructor. Conditionally `noexcept` according to construction. |
+| `void destroy(T* ptr) noexcept` | Explicitly destroy the live object and push the slot back onto the free-list head. `destroy(nullptr)` is a no-op. |
+| `std::size_t available() const noexcept` | Return the current number of free slots. |
+
+The pool is single-threaded, with deleted copy and move operations.
+Constructors and destructors of `T` must not reenter the same pool, including
+during teardown. The pool requires nonthrowing element destruction.
+
+## Object lifetime, memory reuse, and complexity
+
+A slot starts with an active pointer member. Creation saves its successor,
+updates the free-list head and count, then placement-constructs `T` in the
+union. The bitmap marks the slot occupied only after construction succeeds.
+If construction throws, the pool reconstructs the link member and restores
+the head and count before propagating the original exception. C++ unwinds
+the successfully constructed subobjects of the failed construction.
+Subsequent pool cleanup visits only fully constructed live objects.
+
+The union's size and alignment accommodate both the payload and the link.
+This supports small, over-aligned, non-default-constructible, non-trivial,
+and move-only types. Placement new returns a fresh pointer to the live
+object. Ordinary destruction and teardown access the active member before
+switching back to the free link or ending the slot lifetime. These accesses
+need no `std::launder`. A union is pointer-interconvertible with its member,
+including when `T` is a non-standard-layout type. In Release, the live
+object pointer recovers its owning `Slot*`, and subtraction within the
+actual slot array yields the bitmap index.
+
+Release `create()` and `destroy()` take O(1) for the pool's free-list,
+bitmap, and count operations. `available()` is O(1). Initialization and
+final cleanup are O(N), and Debug pointer validation scans O(N) slot
+addresses. Storage is proportional to capacity and slot size, with a
+bitmap and two scalar bookkeeping fields. Element construction and
+destruction can add their own costs, including allocation or blocking.
+The pool itself uses placement new on existing storage and has no
+explicit heap allocations, mutexes, atomic operations, or system calls
+on valid Release paths.
+
+## Debug-mode safety
+
+Debug `destroy()` compares a non-null candidate address for equality with
+the start of each actual slot. This rejects foreign and interior addresses
+before pointer subtraction, bitmap indexing, or object access. Subtracting
+pointers to unrelated objects is outside the array-relative arithmetic
+guaranteed by C++. After finding a slot, the pool asserts that its
+occupancy bit is set before destroying the object or changing the pool.
+An unoccupied slot catches a double-free attempt before its next reuse.
+
+The six Debug GoogleTest death cases passed under ASan+UBSan and Clang
+TSan. They cover a double free, another pool's pointer, a stack pointer,
+a heap pointer, an interior pointer, and a free slot with occupied
+neighbors. On Linux they require the expected diagnostic and `SIGABRT`.
+`NDEBUG` removes validation and the invalid-input test registrations.
+Use consistent `NDEBUG` settings across translation units instantiating
+the same specialization. GCC 13.3.0 emitted identical 14-instruction
+bodies for the representative `MemoryPool<int, 17>::destroy()` wrapper
+before and after adding debug validation, using `-O3 -DNDEBUG`.
+
+Invalid pointers violate the API contract in Release. Once a new object
+occupies the same address, a raw pointer carries no generation identity
+and cannot reliably distinguish the old lifetime. Generation-tagged
+handles are outside the current scope.
+
+## Correctness and allocation evidence
+
+- The capacity-one test reconstructed one non-standard-layout object
+  containing const and reference members and a move-only resource in the
+  same slot for 100,000 cycles. It observed 100,000 constructions and
+  100,000 destructions, with zero live objects remaining.
+- A fixed-seed model test used capacity 17 and seed `0x4C4F574C`. Its
+  1,000,000 randomized operations included 448,463 creations, 448,448
+  destructions, and 103,089 exhausted requests. A final 15-object drain
+  and a complete 17-slot refill/destruction verified address-set reuse.
+  The total was 448,480 constructions and 448,480 destructions, with zero
+  live objects and all slots available at completion.
+- Alignment tests checked five slots through 16 fill-and-release rounds
+  at each of 1, 8, 16, 32, 64, 128, and 256 bytes.
+- The exception test observed 68 constructor attempts, including 64
+  throws. Four complete objects and 68 RAII members were constructed
+  and destroyed. Previously live objects remained valid, the same free
+  slot was recovered, and an exhausted request did not call a constructor.
+- A partial-occupancy teardown test observed six constructions and six
+  destructions, including three live objects cleaned up by the pool.
+
+The isolated `lowlat_allocation_tests` executable reuses a single set of
+global replacement `operator new` and `operator delete` overloads.
+Thread-local scoped tracking counts requests separately for scalar and
+array, ordinary, aligned, and nothrow allocation, and for the matching
+deallocation overloads, including sized forms. All eight positive-control
+pairs observed one allocation and one deallocation. Volatile function
+pointers keep those calls observable where a compiler could elide a
+matching `new` and `delete` expression. The million-cycle test reads each
+value through an opaque call. Assertions and reporting run outside the
+tracked regions.
+
+| Tracked workload | Observed operations | Allocation / deallocation requests |
+|---|---|---:|
+| Empty pool construction and initialization | 1,024 inline slots initialized | 0 / 0 |
+| Empty pool destruction | One pool destroyed | 0 / 0 |
+| Repeated `uint64_t` create/destroy | 1,000,000 pairs, checksum 500000500000, 1,024 slots available at the end | 0 / 0 |
+| Full-capacity reuse in non-sequential order | 64 rounds of 17 slots, 1,088 creates and destroys, 64 exhausted requests | 0 / 0 |
+| Non-trivial lifetime and automatic cleanup | 4,099 constructions and destructions, including three live objects cleaned up at teardown | 0 / 0 |
+| 256-byte-aligned full-capacity reuse | 32 rounds of 17 slots, 544 creates and destroys, 32 exhausted requests | 0 / 0 |
+| Element-owned resource | One resource acquired and released, with pool capacity restored | 1 / 1 |
+
+Release and ASan+UBSan produced identical request counts. The tracker
+observes calls to the replaced operators on the tracked thread. Direct
+`malloc/free` calls, custom allocators that bypass those operators,
+operating-system allocations, and work on untracked threads are outside
+its scope. User-defined elements can allocate independently of the pool.
+
+## Memory footprint
+
+Measured on the GCC 13.3 x86-64 build. Sizes and alignments are in bytes.
+
+| Pool | Slot size / alignment | Pool size / alignment | Bitmap |
+|---|---:|---:|---:|
+| `char, 16` | 8 / 8 | 152 / 8 | 8 |
+| `int, 1` | 8 / 8 | 32 / 8 | 8 |
+| `int, 10` | 8 / 8 | 104 / 8 | 8 |
+| `uint64_t, 1024` | 8 / 8 | 8336 / 8 | 128 |
+| `std::string, 16` | 32 / 8 | 536 / 8 | 8 |
+| `alignas(128)` element, 4 slots | 128 / 128 | 640 / 128 | 8 |
+
+The pointer link sets the minimum slot size and alignment, so it costs
+space for small payloads. The occupancy bitmap uses one logical bit per
+slot and rounds to the library's storage granularity. The free-list head
+and available counter each use eight bytes on this build. Over-alignment
+can require tail padding. The pool reserves all slots up front and links
+them in its constructor, even when only one object will be live. The
+benchmarked 1,024-slot pools reserve 8,336 bytes for the eight-byte payload
+and 65,680 bytes for the 64-byte payload.
+
+## Benchmark methodology and evidence
+
+The benchmark used an Intel Core i7-5600U @ 2.60 GHz, Ubuntu 24.04.5 LTS
+under WSL2 kernel `6.18.58.1-microsoft-standard-WSL2`, GCC 13.3.0,
+CMake 3.28.3, Google Benchmark v1.9.1, glibc 2.39, and
+`libstdc++.so.6.0.33`. The Release build used
+`-std=c++17 -O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror` with sanitizers
+disabled. The benchmark ran on one thread pinned and verified on guest
+CPU 2. Guest affinity does not reserve the underlying physical core or
+control Windows host scheduling.
+
+The three strategies use the same payload, constructor arguments, payload
+checks, and matched non-inlined create/destroy call boundaries.
+`DoNotOptimize` and `ClobberMemory` keep values and storage observable.
+Optimized disassembly confirmed that both heap baselines call
+`operator new(unsigned long)` and sized `operator delete` in the primary
+workload. The pool wrappers use inline slot and free-list operations with
+no calls. No allocation-counting replacements are linked into the
+benchmark.
+
+Each strategy runs five times per workload, with rotating strategy order.
+Capacity is 1,024. The primary payload is an eight-byte `uint64_t`.
+The additional payload is a non-trivial allocation-free 64-byte object.
+Immediate reuse keeps one object live at a time. Batched runs construct
+and validate a whole batch before destroying its elements in a precomputed
+non-sequential order. Pool and allocator construction, setup, warm-up,
+final cleanup, percentile queries, and reporting are outside the measured
+interval. Throughput counts one successful create/destroy pair per cycle
+and divides that count by wall-clock seconds.
+
+| Workload | Warm-up pairs per run | Measured pairs per run |
+|---|---:|---:|
+| Immediate `uint64_t` | 100,000 | 1,000,000 |
+| Batch 16 | 100,000 | 1,000,000 |
+| Batch 128 | 100,096 | 999,936 |
+| Batch 1,024 | 100,352 | 999,424 |
+| Immediate non-trivial 64-byte payload | 100,000 | 1,000,000 |
+| Split latency and pair latency, each | 100,000 | 1,000,000 |
+
+The preserved JSON contains 105 successful runs, including 75 throughput
+runs and 30 latency runs. Fifteen split-latency runs produce two rows each
+in the latency CSV. Fifteen independent pair-latency runs produce one row
+each, for 45 per-metric rows. Every recorded run completed the intended
+operation count and passed the payload and checksum checks. Each latency
+metric recorded exactly 1,000,000 samples per run. The report script
+regenerates both CSVs byte-for-byte from the archived JSON.
+[Throughput CSV](benchmarks/pool_throughput.csv) ·
+[Latency CSV](benchmarks/pool_latency.csv) ·
+[Raw JSON](benchmarks/pool_runs.json) ·
+[Timer sanity check](benchmarks/pool_timer.txt) ·
+[Report script](benchmarks/pool_report.py)
+
+```bash
+cmake -S lowlat -B build-stage4-bench -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=17 -DLOWLAT_BUILD_BENCHMARKS=ON -DLOWLAT_SANITIZE=
+cmake --build build-stage4-bench --target bench_timer bench_spsc bench_pool -j 3
+LOWLAT_POOL_CPU=2 timeout 180s build-stage4-bench/benchmarks/bench_pool \
+  --benchmark_min_warmup_time=0 --benchmark_out=/tmp/pool_reproduction.json \
+  --benchmark_out_format=json
+python3 lowlat/docs/benchmarks/pool_report.py --raw /tmp/pool_reproduction.json
+```
+
+## Throughput results
+
+Median million create/destroy pairs per second:
+
+| Workload | Pool | `new/delete` | `std::allocator` |
+|---|---:|---:|---:|
+| Immediate `uint64_t` | 122.056 | 57.280 | 59.608 |
+| Batch 16 | 133.284 | 42.116 | 43.250 |
+| Batch 128 | 144.725 | 43.459 | 45.137 |
+| Batch 1,024 | 139.719 | 42.756 | 42.136 |
+| Immediate non-trivial 64-byte payload | 103.170 | 46.081 | 45.701 |
+
+Primary immediate `uint64_t` workload:
+
+| Strategy | Min M pairs/s | Median M pairs/s | Max M pairs/s | Median amortized ns/pair | vs. `new/delete` | vs. `std::allocator` |
+|---|---:|---:|---:|---:|---:|---:|
+| MemoryPool | 118.598 | 122.056 | 134.077 | 8.19 | 2.131x | 2.048x |
+| `new/delete` | 54.155 | 57.280 | 61.523 | 17.46 | 1.000x | 0.961x |
+| `std::allocator` | 57.170 | 59.608 | 60.615 | 16.78 | 1.041x | 1.000x |
+
+## Latency results
+
+Split latency brackets allocation/construction and destruction/deallocation
+separately, with payload validation between them. The separate pair
+workload brackets the whole create, validation, and destroy sequence.
+Histogram recording follows the timed operation. Percentiles use the
+existing histogram estimates. Every entry below is the median of five
+per-run statistics, in nanoseconds. The last column is the median of
+the five run maxima. These values are not percentiles of a pooled
+distribution.
+
+| Metric | Strategy | Min | Mean | p50 | p90 | p99 | p99.9 | Median run max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Allocate + construct | MemoryPool | 0 | 26.91 | 0 | 94 | 94 | 94 | 112935 |
+| Allocate + construct | `new/delete` | 0 | 28.79 | 0 | 94 | 94 | 94 | 157809 |
+| Allocate + construct | `std::allocator` | 0 | 28.23 | 0 | 94 | 94 | 94 | 81956 |
+| Destroy + deallocate | MemoryPool | 0 | 23.65 | 0 | 94 | 94 | 94 | 117911 |
+| Destroy + deallocate | `new/delete` | 0 | 30.53 | 0 | 94 | 94 | 94 | 354107 |
+| Destroy + deallocate | `std::allocator` | 0 | 30.50 | 0 | 94 | 94 | 94 | 228874 |
+| Complete pair | MemoryPool | 0 | 26.57 | 0 | 94 | 94 | 94 | 94816 |
+| Complete pair | `new/delete` | 0 | 38.33 | 0 | 94 | 94 | 187 | 90310 |
+| Complete pair | `std::allocator` | 0 | 37.52 | 0 | 94 | 94 | 94 | 226621 |
+
+The timer sanity check on guest CPU 2 measured a median batched average
+of 20.81 ns/call. Consecutive reads had a p50 of 0 ns and a p99 of 94 ns.
+Equal timestamps produce zero-duration samples. The observed timer
+granularity obscures differences between short operations. Timestamp reads
+and histogram recording also perturb the workload. No assumed timer
+overhead was subtracted.
+
+## Performance interpretation and limitations
+
+The pool led both heap baselines in median throughput across all five
+measured workloads. It achieved 122.056 million pairs per second and
+8.19 amortized ns/pair in the primary workload. Its relative advantage
+increased in the tested batches, reaching 3.330x over `new/delete` at batch
+128. The intrusive list and contiguous storage allow the pool to serve
+allocation-free element operations without calls to a general-purpose
+allocator. Both heap baselines used the same underlying allocation
+operators on this build.
+
+The measurements did not isolate allocator caching, locks, system calls,
+cache locality, or scheduling effects. The throughput result therefore
+does not establish a per-operation tail-latency advantage. The coarse
+individual samples and mixed run maxima leave such differences unresolved.
+The comparison applies to these payloads, capacities, and the tested
+WSL2 environment. Fixed capacity, up-front memory reservation and
+initialization, and single-threaded ownership remain design trade-offs.
+
+## Final verification
+
+| Configuration | Result |
+|---|---|
+| Release | 153/153 passed in 6.28 s. |
+| Debug ASan+UBSan | 159/159 passed in 35.59 s with leak detection enabled. |
+| Debug Clang 18 TSan, local | 149/149 passed in 99.59 s. |
+
+There were zero skips and no unexpected sanitizer reports. Both Debug
+suites passed all six pool death tests. The applicable test lists match
+the previous verification runs, including all concurrent stress tests.
+Release and ASan+UBSan retain the ten allocation-counting cases. Clang
+TSan excludes exactly those cases because its runtime defines the same
+global allocation operators. The workflow expects 149 tests with Clang
+TSan and 159 with its GCC fallback. GitHub's Actions API reported that
+the latest ThreadSanitizer run on `main`, at the reviewed code commit
+`2f30e3e`, completed successfully.
+[ThreadSanitizer run 49297949900](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49297949900)
+
+Benchmark-disabled builds retain the full applicable test suites and fetch
+no Google Benchmark dependency. The enabled Release build produced
+`bench_timer`, `bench_spsc`, and `bench_pool`, with strict project warnings
+and sanitizers disabled. Review found no defect in the pool, allocation
+tracker, or benchmark that required a source change or invalidated the
+preserved measurements. TSan provides dynamic coverage of executed paths
+and does not prove race freedom for all possible executions.
+
+## README Stage 4 completion checklist
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Contiguous aligned storage for every slot | PASS | Inline union array and alignment tests through 256 bytes. |
+| Intrusive free list and positive fixed capacity | PASS | Each free slot holds its own link. Capacity 17 completed the model test. |
+| Constant-time Release allocation and deallocation | PASS | Free-list head, bitmap, and count updates use fixed work per operation. |
+| Single-threaded contract and documented API | PASS | Both lifetime operations and `available()` are documented, including the no-reentry precondition. |
+| Exhaustion handling | PASS | `create()` returned `nullptr` without invoking the constructor or allocating fallback storage. |
+| Complete address-set reuse | PASS | Randomized refill, full-capacity allocation tests, and over-aligned reuse recovered the original slots. |
+| Constructor, destructor, and exception behavior | PASS | Balanced lifetime counts, partial-construction unwinding, recovery, and destruction of remaining live objects. |
+| Debug double-free detection | PASS | Both Debug sanitizer suites passed the occupancy-assertion death tests. |
+| Debug out-of-pool pointer detection | PASS | Foreign-pool, stack, heap, and interior addresses reached the expected diagnostic. |
+| ASan verification | PASS | 159/159 passed with leak detection enabled. |
+| Benchmark advantage over `new/delete` | PASS | The pool led the heap baseline in median throughput in all five tested workloads. |
+| Explain design advantages and trade-offs | PASS | Inline storage and the intrusive list avoid heap calls for allocation-free elements. Fixed capacity and initialization cost remain. |
+| Combined README completion criterion | PASS | Correctness and allocator performance verified for the tested configurations and workloads. |
+
+Per-thread pools and cross-thread slot return are optional stretch goals.
