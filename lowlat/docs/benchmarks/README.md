@@ -1,0 +1,198 @@
+# Reproduce LowLat benchmarks
+
+The [inventory](benchmark_inventory.md) maps the implemented workloads to
+the original Stage 6 requirements. Measurements in this directory are frozen
+Stage 3–5 evidence. New measurements go to a fresh, timestamped directory
+under a separate results root.
+
+## Build and run
+
+Use Bash, a C++17 GCC or Clang toolchain, CMake 3.16 or newer, Unix Make,
+Git, Python 3, and the Linux utilities `flock`, `timeout`, `realpath`, and
+`sha256sum`. CMake fetches GoogleTest v1.15.2 and Google Benchmark v1.9.1
+on a clean configuration. A previously populated dependency cache can be
+reused. Tools such as `lscpu`, `ldd`, and `dpkg-query` add metadata when
+available.
+
+Run these commands from the repository root.
+
+```bash
+lowlat/scripts/run_benchmarks.sh --help
+lowlat/scripts/run_benchmarks.sh --build-only --jobs 3 all
+lowlat/scripts/run_benchmarks.sh --results-dir "$PWD/fresh results" --timeout 15 timer
+lowlat/scripts/run_benchmarks.sh --timeout 600 spsc
+lowlat/scripts/run_benchmarks.sh --timeout 180 pool
+lowlat/scripts/run_benchmarks.sh --timeout 900 logger
+lowlat/scripts/run_benchmarks.sh --jobs 3 --timeout 900 all
+```
+
+Use `--build-dir PATH` to select a single-configuration Unix Makefiles
+build tree, and `--results-dir PATH` to select the parent of the unique run
+directories. Relative option paths resolve from the caller's directory.
+The runner can itself be called by absolute path from any directory. A
+shared build directory is locked for cooperating runner invocations.
+Use a dedicated Release tree if you need to retain a separate sanitizer build.
+
+The runner explicitly configures Release, C++17, benchmarks enabled, and
+`LOWLAT_SANITIZE=`. It waits for every selected target to link and checks
+the actual compile and link commands for strict warnings, Release
+optimization, and sanitizer flags before running. It does not run CTest.
+The native commands also work with a manual build.
+
+```bash
+repo=$PWD
+build="$repo/build-benchmarks"
+results=$(mktemp -d)
+cmake -S "$repo/lowlat" -B "$build" -G 'Unix Makefiles' \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 \
+  -DLOWLAT_BUILD_BENCHMARKS=ON -DLOWLAT_SANITIZE=
+cmake --build "$build" --parallel 3 --target bench_timer bench_spsc bench_pool bench_logger
+
+timeout 15s "$build/benchmarks/bench_timer" > "$results/timer.txt"
+LOWLAT_PRODUCER_CPU=0 LOWLAT_CONSUMER_CPU=2 timeout 600s \
+  "$build/benchmarks/bench_spsc" --benchmark_min_warmup_time=0 \
+  --benchmark_out="$results/spsc.json" --benchmark_out_format=json
+LOWLAT_POOL_CPU=2 timeout 180s \
+  "$build/benchmarks/bench_pool" --benchmark_min_warmup_time=0 \
+  --benchmark_out="$results/pool.json" --benchmark_out_format=json
+timeout 900s "$build/benchmarks/bench_logger" "$results/logger"
+```
+
+Run the last four commands individually as needed. The manual CPU numbers
+are the historical guest assignments and must be available before use.
+`bench_timer` takes no options and prints text. SPSC and pool use native
+Google Benchmark JSON options, with the framework warm-up disabled because
+the workloads already implement their own warm-up. The logger takes one
+output prefix and writes `-throughput.csv`, `-latency.csv`, and
+`-timer.txt`. It has no reduced-workload CLI. The runner preserves all
+native outputs and does not synthesize logger JSON. The archived
+`logger_runs.json` combines the archived CSVs and environment.
+
+## Affinity and measurement conditions
+
+SPSC auto-selects two guest CPUs, preferring distinct cores where topology is
+known. Set `LOWLAT_PRODUCER_CPU` and `LOWLAT_CONSUMER_CPU` together to
+specify CPUs, or set `LOWLAT_PIN=off` with those variables unset. The JSON
+context records the selection policy and each measured row has a
+`pinned_workers` count. The pool selects an available CPU by default.
+Set `LOWLAT_POOL_CPU=2` for the historical assignment or
+`LOWLAT_POOL_CPU=off` to disable it. Its JSON context reports whether
+pinning was verified. The logger selects from the inherited mask, reserves
+one CPU for the async worker, and verifies per-thread pinning. Measured
+assignments are in its throughput CSV. The standalone timer inherits
+the caller's affinity and does not verify pinning itself. If doing a
+timer-only manual run on a known available CPU, use
+`taskset -c 2 "$build/benchmarks/bench_timer"`. The runner never applies a
+suite-wide CPU mask.
+
+Guest affinity limits placement within the guest. It cannot reserve host
+cores or control WSL2 host scheduling. Four or eight logger producers can
+oversubscribe their assigned CPUs and the worker adds another runnable
+thread. CPU-frequency and turbo controls are read only where visible. A
+missing control or a guest-reported frequency is insufficient evidence of
+the host's turbo or frequency state. Avoid competing workloads when
+collecting measurements. Set an absolute `TMPDIR` if the logger's
+temporary-file filesystem must be controlled.
+
+| Executable | Warm-up and measured repetitions |
+|---|---|
+| `bench_timer` | 100,000 calls, then 20 batches of one million and one million consecutive-read gaps. |
+| `bench_spsc` | 100,000 transfers per named run, then five runs per queue and workload. |
+| `bench_pool` | At least 100,000 warm-up pairs per run, rounded for batches, then five runs per strategy and workload. |
+| `bench_logger` | 100,000 attempted warm-up calls per producer, then five runs per configuration with alternating strategy order. |
+
+Throughput divides completed operations by wall time. An amortized cost
+derived from it does not describe the latency of an individual operation.
+SPSC's archived latency is one-way from successful push attempt to
+successful pop. Logger accepted counts describe successful enqueue for
+async and buffered stream submission for sync. Delivered throughput
+includes final shutdown and verifies records after close. Attempted
+throughput includes rejected calls, so it is especially easy to
+misinterpret under overload. Stream flush does not imply physical storage
+durability.
+
+Percentiles are medians of individual run statistics where stated. Timer
+zero gaps mean equal timestamps. Short latencies can be near a clock tick,
+and per-call timing can perturb the workload. None of the published values
+subtracts estimated timer cost.
+
+## Output and verification
+
+Every runner invocation that reaches setup creates a new `fresh-…`
+directory with the files below.
+
+| File | Content |
+|---|---|
+| `status.txt` | Selection, build-only flag, completion, final stage, exit code. |
+| `commands.sh` | Shell-quoted commands and their working directories. Affinity requests are in the environment file. |
+| `exit-status.tsv` | Exit codes for each attempted configure, build, and benchmark. |
+| `*.stdout.log`, `*.stderr.log` | Separate streams, including failure and timeout diagnostics. |
+| `environment.txt` | UTC timestamp, Git provenance, CPU topology and eligible CPUs, OS/kernel, WSL detection, requested affinity, build settings, runtime linkage, and visible frequency controls. |
+| `compile_commands.json`, `compiler-and-link.txt` | Full compilation database, selected compile and link commands, and compiler version. |
+| Native benchmark outputs | SPSC/pool JSON, logger CSV and timer check, or standalone timer stdout as listed above. |
+| `SHA256SUMS` | Hashes of files successfully produced, excluding the manifest itself. |
+
+A `result=complete` build-only run has no measurements. A measurement
+run is complete only if every selected executable returns successfully.
+On a nonzero exit, the runner stops and preserves the logs, any partial
+native outputs, and an incomplete status. A timeout normally exits 124,
+or 137 if forced termination is required. An uncatchable interruption can
+leave a directory without a status file or manifest. Treat either absence
+as incomplete. Partial outputs are diagnostic material and should stay
+out of summaries. The runner never promotes results to the historical
+archive.
+
+These commands validate the archive and recompute its statistics.
+
+```bash
+(cd lowlat/docs/benchmarks && sha256sum --check SHA256SUMS)
+python3 lowlat/docs/benchmarks/verify_evidence.py
+python3 lowlat/docs/benchmarks/pool_report.py
+python3 lowlat/docs/benchmarks/logger_report.py
+```
+
+The archive verifier checks SPSC CSV rows against the native JSON, prints
+its throughput and one-way latency summary, regenerates the pool CSVs in
+a temporary directory and compares them byte-for-byte, and calls the
+archived logger's CSV/JSON equality verifier. For a complete fresh pool
+run, use `python3 lowlat/docs/benchmarks/pool_report.py --raw "$run/pool.json"`.
+For fresh SPSC or logger data, group named runs by workload, strategy,
+producer count and capacity as applicable, and take the median of each
+metric within its group. Keep logger `accepted`, `attempted`, and `full`
+histograms separate and use rows with `producer=-1` for the aggregate
+distribution. The following regenerates selected fresh metrics with no
+changes to the artifacts.
+
+```bash
+python3 - "$run" <<'PY'
+import csv, json, statistics, sys
+from collections import defaultdict
+from pathlib import Path
+
+path = Path(sys.argv[1])
+assert "result=complete\n" in (path / "status.txt").read_text()
+assert "build_only=0\n" in (path / "status.txt").read_text()
+groups = defaultdict(list)
+if (path / "spsc.json").exists():
+    for row in json.loads((path / "spsc.json").read_text())["benchmarks"]:
+        kind, queue, *_ = row["name"].split("/")
+        metric = "elements_per_s" if kind == "Throughput" else "p99_ns"
+        groups[kind, queue, metric].append(row[metric])
+if (path / "logger-latency.csv").exists():
+    with (path / "logger-latency.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            if row["producer"] == "-1" and int(row["count"]):
+                key = tuple(row[field] for field in
+                            ("workload", "strategy", "producers", "capacity", "distribution"))
+                groups[(*key, "p99_ns")].append(float(row["p99_ns"]))
+    with (path / "logger-throughput.csv").open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            key = tuple(row[field] for field in ("workload", "strategy", "producers", "capacity"))
+            groups[(*key, "delivered_per_s")].append(float(row["delivered_per_s"]))
+for key, values in sorted(groups.items()):
+    print(*key, "runs", len(values), "median", statistics.median(values))
+PY
+```
+
+Set `run` to the fresh run directory printed by the runner. For a fresh
+manifest, use `(cd "$run" && sha256sum --check SHA256SUMS)`.
