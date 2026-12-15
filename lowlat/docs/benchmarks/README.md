@@ -21,6 +21,7 @@ lowlat/scripts/run_benchmarks.sh --help
 lowlat/scripts/run_benchmarks.sh --build-only --jobs 3 all
 lowlat/scripts/run_benchmarks.sh --results-dir "$PWD/fresh results" --timeout 15 timer
 lowlat/scripts/run_benchmarks.sh --timeout 600 spsc
+lowlat/scripts/run_benchmarks.sh --timeout 600 spsc_stage62
 lowlat/scripts/run_benchmarks.sh --timeout 180 pool
 lowlat/scripts/run_benchmarks.sh --timeout 900 logger
 lowlat/scripts/run_benchmarks.sh --jobs 3 --timeout 900 all
@@ -67,6 +68,44 @@ output prefix and writes `-throughput.csv`, `-latency.csv`, and
 `-timer.txt`. It has no reduced-workload CLI. The runner preserves all
 native outputs and does not synthesize logger JSON. The archived
 `logger_runs.json` combines the archived CSVs and environment.
+
+### Stage 6.2 SPSC comparison
+
+Use `spsc_stage62` for the five-strategy throughput and one-request-in-flight
+round-trip comparison. The existing `spsc` and `all` selections retain the
+legacy four-strategy throughput and one-way measurements. Both SPSC
+selections build the same `bench_spsc` target and preserve the benchmark's
+affinity variables.
+
+The Stage 6.2 runner selects `LOWLAT_SPSC_MODE=stage62`, captures
+`spsc_stage62_runs.json`, and runs the report validator before marking the
+directory complete. The report produces individual-run throughput and
+round-trip CSVs, timer text, and a summary in `spsc_report.stdout.log`. To
+validate them again, run
+`python3 lowlat/scripts/spsc_stage62_report.py "$run" --verify`.
+The original Stage 3 evidence stays separate.
+
+For functional verification of the ping-pong harness, build the SPSC target
+in a separate sanitizer tree and use its reduced workload. It performs a
+forced-expiration cancellation check and then five actual ping-pong runs,
+one per queue strategy, with 1,000 warm-up and 10,000 measured requests each.
+Do not interpret instrumented smoke timings as Release performance evidence.
+
+```bash
+cmake -S lowlat -B build-spsc-smoke-asan -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_CXX_STANDARD=17 -DLOWLAT_BUILD_BENCHMARKS=ON \
+  -DLOWLAT_SANITIZE=address,undefined
+cmake --build build-spsc-smoke-asan --target bench_spsc --parallel 2
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 LOWLAT_SPSC_MODE=smoke \
+  timeout 90s build-spsc-smoke-asan/benchmarks/bench_spsc \
+  --benchmark_min_warmup_time=0 --benchmark_out=/tmp/spsc-smoke-asan.json \
+  --benchmark_out_format=json
+```
+
+Use a separate Debug build with Clang 18 and `LOWLAT_SANITIZE=thread` for
+the TSan smoke check. Set `TSAN_OPTIONS=halt_on_error=1:exitcode=66` and
+`LOWLAT_SPSC_MODE=smoke` when running it. Both workloads preserve one
+producer and one consumer for each direction of the exchange.
 
 ## Affinity and measurement conditions
 

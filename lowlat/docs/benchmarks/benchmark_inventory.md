@@ -1,4 +1,4 @@
-# Stage 6.1 benchmark inventory
+# Stage 6 benchmark inventory
 
 The audit began on `main` at `ec34aa90d37da3cfa92b4e38691930fddbe35b79`
 with a clean working tree. That commit contains the finished Stage 5
@@ -11,8 +11,8 @@ documents the unified wrapper and native commands.
 
 | Requirement from the repository README | Status | Current evidence or gap |
 |---|---|---|
-| SPSC throughput for V1, V2, V3 and a mutex baseline | PARTIALLY COMPLETE | All four variants have throughput measurements, but the mutex variant is a fixed-capacity ring. The requested `std::mutex` + `std::queue` comparison is missing. |
-| SPSC round-trip latency for V1, V2, V3 and the requested baseline | MISSING | The current benchmark times a one-way transfer. It has no return leg or acknowledgment timed by the origin. |
+| SPSC throughput for V1, V2, V3 and a mutex baseline | COMPLETE | Stage 6.2 measured all five strategies, including the requested bounded `std::mutex` + `std::queue` reference and the existing mutex ring. |
+| SPSC round-trip latency for V1, V2, V3 and the requested baseline | COMPLETE | Stage 6.2 times one initiating-thread request/response exchange through two queues. Historical Stage 3 latency is one-way. |
 | MemoryPool versus new/delete versus std::allocator | COMPLETE | Matched payloads, immediate and batched workloads, amortized throughput costs and separate latency distributions. |
 | Logger hot-path latency versus synchronous logger | COMPLETE | Real-file comparison against mutex + fprintf, including accepted and full-rejection distributions and separate delivery throughput. |
 | steady_clock versus rdtsc overhead | PARTIALLY COMPLETE | Batched steady-clock and consecutive-read measurements exist. The RDTSC side and direct comparison are missing. |
@@ -58,7 +58,7 @@ buffering, queueing, guest scheduling, and worker availability all affect
 the comparison. The 92 ns controlled median was about one observed timer
 step. The aspirational latency target remains unverified.
 
-## Integrity and verification
+## Historical archive integrity and Step 6.1 verification
 
 [SHA256SUMS](SHA256SUMS) freezes all 13 pre-existing evidence files and
 report scripts. The [archive verifier](verify_evidence.py) matched every
@@ -76,8 +76,8 @@ All four benchmark executables linked in the runner's Release build-only
 check. Existing successful regression artifacts on the unchanged source
 cover Release 205/205, ASan+UBSan 211/211, and local Clang TSan 192/192,
 with six Debug-only death tests and 19 allocation cases excluded from Clang
-TSan. The sanitizer builds had benchmarks disabled. CI expects 192 Clang
-and 211 GCC TSan tests. This step revalidated the existing artifacts and
+TSan. The sanitizer builds had benchmarks disabled. At Step 6.1 CI expected
+192 Clang and 211 GCC TSan tests. Step 6.1 revalidated the existing artifacts and
 did not repeat the regression suites.
 
 Runner verification was performed from outside the repository, with spaces
@@ -94,11 +94,83 @@ measurement sequence, and a build directory containing spaces were outside
 this smoke verification. The WSL2 guest exposed CPUs 0–3 and no readable
 guest governor or turbo controls.
 
+## Stage 6.2 fresh SPSC comparison
+
+The additional reference uses a default `std::queue<uint64_t>` backed by
+`std::deque`, with one mutex and a logical capacity of 1,024. Lock acquisition
+may block. Deque storage may allocate and release memory during use.
+Its 120-byte inline footprint includes a 40-byte mutex and an 80-byte
+container object. Dynamic storage and allocator overhead are additional.
+The rings preallocate their slots inline.
+
+The separate `spsc_stage62` runner selection preserves the historical
+four-strategy workload and its archive. Capacity, payload, affinity, and
+retry policy are common to all five strategies. A full or empty result is
+retried, with a deadline check and yield every 256 failed operations.
+Throughput checks each consumed sequence in a 10-million-transfer run
+without per-element timestamps. Ping-pong uses two independent queues and
+one outstanding request, checking the sequence both on the responder and on
+the initiator before the end timestamp. Each run warms up with 100,000
+operations. Warm-up and measured ping-pong sequences do not overlap.
+The initiator records exactly one million samples per measured run.
+The coordinator releases both workers per phase; either worker can request
+cancellation, and both are joined on failure. The harness allocates no
+memory in its timed loops. Five runs rotate strategy order.
+
+| Queue | Min / median / max M transfers/s | Amortized ns/element | Median throughput / std::queue | Median p50 / p90 / p99 / p99.9 round trip, ns | Inline bytes / alignment |
+|---|---:|---:|---:|---:|---:|
+| V1 | 64.457 / 72.703 / 86.684 | 13.755 | 14.480× | 458 / 1,368 / 1,648 / 14,720 | 8,208 / 8 |
+| V2 | 38.817 / 81.082 / 82.713 | 12.333 | 16.149× | 548 / 1,192 / 1,648 / 14,912 | 8,320 / 64 |
+| V3 | 102.176 / 220.061 / 249.477 | 4.544 | 43.830× | 366 / 1,280 / 1,648 / 11,776 | 8,320 / 64 |
+| Mutex ring | 5.115 / 5.632 / 5.871 | 177.571 | 1.122× | 1,736 / 2,960 / 4,736 / 50,944 | 8,248 / 8 |
+| Mutex + std::queue | 3.442 / 5.021 / 5.349 | 199.172 | 1.000× | 1,712 / 2,992 / 4,672 / 46,848 | 120 / 8 |
+
+Amortized throughput cost divides wall time by transfers. Round-trip
+percentiles are medians of per-run histogram percentiles. They describe
+complete request/reply exchanges and have no one-way conversion. V2
+improved median throughput by 11.5% over V1 while increasing p50
+round-trip latency. V3 improved median throughput by 2.71× over V2 and
+reduced p50 and p99.9 latency. All three SPSC p99 medians were equal.
+One outstanding request caps occupancy at one element per queue and limits
+opportunities to amortize synchronization across a stream. Atomic
+publication and cache-line movement can affect each leg, and each mutex
+operation acquires a lock. WSL2 guest and host scheduling can widen tails.
+This experiment does not isolate cache misses, coherence traffic, false
+sharing, or allocation cost.
+
+The Release run used GCC 13.3, CMake 3.28.3, Google Benchmark 1.9.1, glibc
+2.39, and `-O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic -Werror`
+without sanitizers. The Ubuntu 24.04.5 LTS WSL2 guest ran kernel 6.18.58.1
+on an Intel Core i7-5600U, with two guest cores and four logical CPUs.
+Both measured threads verified affinity on different guest cores (CPUs 0
+and 2). Guest affinity does not isolate host cores. The CPU 0 sanity check
+measured a 21.116 ns batched call average and one million consecutive gaps,
+with 782,700 zero gaps, 91 ns minimum positive gap, and p50/p99/p99.9 of
+0/92/92 ns. Equal reads produce a zero gap. No overhead was subtracted.
+
+Reproduce via `lowlat/scripts/run_benchmarks.sh --timeout 600 spsc_stage62`.
+The completed fresh run is `/tmp/lowlat-stage62/fresh-20261215T090655Z-IjmoFXJn`.
+It contains `spsc_stage62_runs.json`, `spsc_stage62_throughput.csv`,
+`spsc_stage62_roundtrip.csv`, `spsc_stage62_timer.txt`, launch and execution
+logs, environment metadata, and `SHA256SUMS`. The report script at
+[lowlat/scripts/spsc_stage62_report.py](../../scripts/spsc_stage62_report.py)
+checks the individual counts, rotated order, and raw-to-CSV agreement.
+This fresh evidence has not been promoted to the historical archive.
+
+Stage 6.2 adds four queue tests, including a one-million-element FIFO
+stress case with a 120-second CTest timeout. Release passed 209/209,
+Debug ASan+UBSan passed 215/215 with leak detection, and local Clang 18 TSan
+passed 196/196. There were zero unexpected skips or sanitizer reports.
+The six Debug pool death cases and 19 Clang allocation-test exclusions
+are preserved. Separate ASan+UBSan and Clang TSan smoke builds each passed
+the forced deadline check and all five 10,000-sample ping-pong workloads.
+Their timings are outside the Release tables. The workflow verifier now
+expects 196 Clang and 215 GCC cases and requires the new FIFO stress case.
+Both verifier branches were checked, using the ASan+UBSan inventory as
+the GCC branch fixture. Hosted CI for the update remains pending.
+
 ## Deferred work
 
-- **6.2 — SPSC references and round trip.** Add the distinct
-  mutex + std::queue comparison and a true request/return measurement,
-  with their own identities and archived evidence.
 - **6.3 — Clock comparison.** Add steady_clock versus RDTSC, defining
   serialization, migration handling and the cycles-to-time methodology.
 - **6.4 — Consolidated analysis.** Compare like-for-like measured workloads

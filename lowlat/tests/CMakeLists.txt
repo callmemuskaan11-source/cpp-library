@@ -9,6 +9,7 @@ add_executable(lowlat_tests
     test_spsc.cpp
     test_spsc_stress.cpp
     test_mutex_ring_buffer.cpp
+    test_mutex_std_queue.cpp
     test_pool.cpp
     test_logger.cpp
 )

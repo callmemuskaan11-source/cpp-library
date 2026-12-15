@@ -1,4 +1,5 @@
 #include "mutex_ring_buffer.hpp"
+#include "mutex_std_queue.hpp"
 
 #include <lowlat/latency_histogram.hpp>
 #include <lowlat/spsc_ring_buffer.hpp>
@@ -16,8 +17,11 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <optional>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -176,7 +180,10 @@ struct Phase {
 };
 
 struct RunControl {
-    const Clock::time_point deadline = Clock::now() + kTimeout;
+    explicit RunControl(std::chrono::seconds timeout = kTimeout)
+        : deadline(Clock::now() + timeout) {}
+
+    const Clock::time_point deadline;
     Phase warm;
     Phase measured;
     std::atomic<bool> cancelled{false};
@@ -189,7 +196,7 @@ struct RunControl {
     void check() const {
         // No data is published through cancellation. The deadline bounds the wait.
         if (cancelled.load(std::memory_order_relaxed) || Clock::now() >= deadline) {
-            throw std::runtime_error("Transfer cancelled or 90-second deadline exceeded");
+            throw std::runtime_error("Transfer cancelled or deadline exceeded");
         }
     }
 
@@ -352,7 +359,129 @@ Result transfer(const Pinning& pinning) {
     return result;
 }
 
+// Requests and replies use separate SPSC ownership directions. The initiator
+// waits for the matching reply before it submits another request.
+template <template <typename, std::size_t> class Queue>
+Result roundtrip(const Pinning& pinning, Sequence warmup, Sequence count,
+                 std::chrono::seconds timeout = kTimeout) {
+    Queue<Sequence, kCapacity> requests;
+    Queue<Sequence, kCapacity> replies;
+    RunControl control(timeout);
+    Result result;
+    Clock::time_point begin;
+    Clock::time_point end;
+    std::exception_ptr initiator_error;
+    std::exception_ptr responder_error;
+
+    const auto push = [&](auto& queue, Sequence value, std::uint64_t& retries) {
+        while (!queue.try_push(value)) {
+            control.retry(retries);
+        }
+    };
+    const auto pop = [&](auto& queue, Sequence expected, std::uint64_t& retries) {
+        Sequence value = 0;
+        while (!queue.try_pop(value)) {
+            control.retry(retries);
+        }
+        if (value != expected) {
+            throw std::runtime_error("Round-trip sequence mismatch");
+        }
+        return value;
+    };
+    const auto work = [&](bool initiating, Sequence first, Sequence length,
+                          bool measured, std::array<std::uint64_t, 2>& retries) {
+        for (Sequence i = 0; i < length; ++i) {
+            if ((i & 4095U) == 0) {
+                control.check();
+            }
+            const Sequence sequence = first + i;
+            if (initiating) {
+                const auto start = measured ? lowlat::Timer::now_ns() : 0;
+                push(requests, sequence, retries[0]);
+                pop(replies, sequence, retries[1]);
+                if (measured) {
+                    const auto finish = lowlat::Timer::now_ns();
+                    if (finish < start) {
+                        throw std::runtime_error("Round-trip clock moved backwards");
+                    }
+                    result.histogram.record(finish - start);
+                }
+            } else {
+                const auto request = pop(requests, sequence, retries[1]);
+                push(replies, request, retries[0]);
+            }
+        }
+    };
+    const auto worker = [&](bool initiating, std::array<std::uint64_t, 2>& retries,
+                            std::exception_ptr& error) {
+        try {
+            pin_current_thread(initiating ? pinning.producer : pinning.consumer);
+            control.arrive(control.warm);
+            std::array<std::uint64_t, 2> warm_retries{};
+            work(initiating, 0, warmup, false, warm_retries);
+            control.arrive(control.measured);
+            if (initiating) {
+                begin = Clock::now();
+            }
+            work(initiating, warmup, count, true, retries);
+            if (initiating) {
+                end = Clock::now();
+            }
+        } catch (...) {
+            error = std::current_exception();
+            control.cancel();
+        }
+    };
+
+    std::array<std::uint64_t, 2> initiator_retries{};
+    std::array<std::uint64_t, 2> responder_retries{};
+    std::thread initiator(worker, true, std::ref(initiator_retries), std::ref(initiator_error));
+    std::thread responder;
+    std::exception_ptr coordinator_error;
+    try {
+        responder = std::thread(worker, false, std::ref(responder_retries), std::ref(responder_error));
+        control.wait_until_ready(control.warm);
+        control.start(control.warm);
+        control.wait_until_ready(control.measured);
+        if (!requests.empty() || !replies.empty()) {
+            throw std::runtime_error("Round-trip warm-up left pending data");
+        }
+        control.start(control.measured);
+    } catch (...) {
+        coordinator_error = std::current_exception();
+        control.cancel();
+    }
+    initiator.join();
+    if (responder.joinable()) {
+        responder.join();
+    }
+    for (const auto& error : {initiator_error, responder_error, coordinator_error}) {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+    if (end <= begin || end > control.deadline || !requests.empty() || !replies.empty() ||
+        result.histogram.count() != count) {
+        throw std::runtime_error("Invalid round-trip interval, pending data, or sample count");
+    }
+    result.elapsed_seconds = std::chrono::duration<double>(end - begin).count();
+    result.full_retries = initiator_retries[0] + responder_retries[0];
+    result.empty_retries = initiator_retries[1] + responder_retries[1];
+    return result;
+}
+
 bool benchmark_failed = false;  // Accessed by the serial benchmark runner only.
+
+void record_histogram(benchmark::State& state, const lowlat::LatencyHistogram& histogram) {
+    state.counters["samples"] = static_cast<double>(histogram.count());
+    state.counters["min_ns"] = static_cast<double>(histogram.min());
+    state.counters["mean_ns"] = histogram.mean();
+    state.counters["p50_ns"] = static_cast<double>(histogram.percentile(50));
+    state.counters["p90_ns"] = static_cast<double>(histogram.percentile(90));
+    state.counters["p99_ns"] = static_cast<double>(histogram.percentile(99));
+    state.counters["p999_ns"] = static_cast<double>(histogram.percentile(99.9));
+    state.counters["max_ns"] = static_cast<double>(histogram.max());
+}
 
 template <template <typename, std::size_t> class Queue, bool Latency>
 void measure(benchmark::State& state, const Pinning& pinning) {
@@ -369,15 +498,7 @@ void measure(benchmark::State& state, const Pinning& pinning) {
             state.counters["empty_retries"] = static_cast<double>(result.empty_retries);
             state.counters["pinned_workers"] = pinning.producer >= 0 ? 2 : 0;
             if constexpr (Latency) {
-                const auto& histogram = result.histogram;
-                state.counters["samples"] = static_cast<double>(histogram.count());
-                state.counters["min_ns"] = static_cast<double>(histogram.min());
-                state.counters["mean_ns"] = histogram.mean();
-                state.counters["p50_ns"] = static_cast<double>(histogram.percentile(50));
-                state.counters["p90_ns"] = static_cast<double>(histogram.percentile(90));
-                state.counters["p99_ns"] = static_cast<double>(histogram.percentile(99));
-                state.counters["p999_ns"] = static_cast<double>(histogram.percentile(99.9));
-                state.counters["max_ns"] = static_cast<double>(histogram.max());
+                record_histogram(state, result.histogram);
             } else {
                 state.counters["elements_per_s"] = count / result.elapsed_seconds;
                 state.counters["amortized_ns"] = result.elapsed_seconds * 1e9 / count;
@@ -428,6 +549,159 @@ void register_runs(const Pinning& pinning) {
     }
 }
 
+constexpr Sequence kSmokeWarmup = 1'000;
+constexpr Sequence kSmokeCount = 10'000;
+
+template <template <typename, std::size_t> class Queue>
+void measure_roundtrip(benchmark::State& state, const Pinning& pinning, bool smoke) {
+    for (auto iteration : state) {
+        static_cast<void>(iteration);
+        try {
+            const auto count = smoke ? kSmokeCount : kLatencyCount;
+            const auto result = roundtrip<Queue>(pinning, smoke ? kSmokeWarmup : kWarmup, count);
+            state.SetIterationTime(result.elapsed_seconds);
+            state.SetItemsProcessed(count);
+            state.counters["elapsed_s"] = result.elapsed_seconds;
+            state.counters["roundtrips_per_s"] = count / result.elapsed_seconds;
+            state.counters["full_retries"] = static_cast<double>(result.full_retries);
+            state.counters["empty_retries"] = static_cast<double>(result.empty_retries);
+            state.counters["pinned_workers"] = pinning.producer >= 0 ? 2 : 0;
+            record_histogram(state, result.histogram);
+        } catch (const std::exception& error) {
+            benchmark_failed = true;
+            state.SkipWithError(error.what());
+            break;
+        } catch (...) {
+            benchmark_failed = true;
+            state.SkipWithError("Unexpected benchmark exception");
+            break;
+        }
+    }
+}
+
+void timer_sanity(benchmark::State& state, int cpu) {
+    for (auto iteration : state) {
+        static_cast<void>(iteration);
+        try {
+            auto sample = std::async(std::launch::async, [cpu] {
+                pin_current_thread(cpu);
+                constexpr std::size_t count = 1'000'000;
+                std::vector<std::uint64_t> gaps(count);
+                for (std::size_t i = 0; i < 100'000; ++i) {
+                    benchmark::DoNotOptimize(lowlat::Timer::now_ns());
+                }
+                const auto begin = lowlat::Timer::now_ns();
+                for (std::size_t i = 0; i < count; ++i) {
+                    benchmark::DoNotOptimize(lowlat::Timer::now_ns());
+                }
+                const auto end = lowlat::Timer::now_ns();
+                if (end <= begin) {
+                    throw std::runtime_error("Invalid batched timer interval");
+                }
+                auto previous = lowlat::Timer::now_ns();
+                for (auto& gap : gaps) {
+                    const auto now = lowlat::Timer::now_ns();
+                    if (now < previous) {
+                        throw std::runtime_error("Timer sanity clock moved backwards");
+                    }
+                    gap = now - previous;
+                    previous = now;
+                }
+                return std::make_pair(end - begin, std::move(gaps));
+            });
+            auto [elapsed, gaps] = sample.get();
+            std::sort(gaps.begin(), gaps.end());
+            const auto positive = std::upper_bound(gaps.begin(), gaps.end(), 0);
+            if (positive == gaps.end()) {
+                throw std::runtime_error("Timer sanity found no positive timestamp difference");
+            }
+            state.SetIterationTime(static_cast<double>(elapsed) / 1e9);
+            state.counters["cpu"] = cpu;
+            state.counters["pinned_workers"] = cpu >= 0 ? 1 : 0;
+            state.counters["samples"] = static_cast<double>(gaps.size());
+            state.counters["batched_average_ns"] = static_cast<double>(elapsed) / gaps.size();
+            state.counters["zero_samples"] = static_cast<double>(positive - gaps.begin());
+            state.counters["min_positive_ns"] = static_cast<double>(*positive);
+            state.counters["p50_ns"] = gaps[gaps.size() * 500 / 1000 - 1];
+            state.counters["p99_ns"] = gaps[gaps.size() * 990 / 1000 - 1];
+            state.counters["p999_ns"] = gaps[gaps.size() * 999 / 1000 - 1];
+        } catch (const std::exception& error) {
+            benchmark_failed = true;
+            state.SkipWithError(error.what());
+            break;
+        }
+    }
+}
+
+struct Stage62Variant {
+    const char* name;
+    void (*throughput)(benchmark::State&, const Pinning&);
+    void (*pingpong)(benchmark::State&, const Pinning&, bool);
+    std::size_t bytes;
+    std::size_t alignment;
+};
+
+template <template <typename, std::size_t> class Queue>
+constexpr Stage62Variant stage62_variant(const char* name) {
+    using Storage = Queue<Sequence, kCapacity>;
+    return {name, measure<Queue, false>, measure_roundtrip<Queue>,
+            sizeof(Storage), alignof(Storage)};
+}
+
+void register_stage62(const Pinning& pinning, bool smoke) {
+    using lowlat::benchmark_support::MutexRingBuffer;
+    using lowlat::benchmark_support::MutexStdQueue;
+    const std::array<Stage62Variant, 5> variants{{
+        stage62_variant<lowlat::SpscRingBuffer>("V1"),
+        stage62_variant<lowlat::SpscRingBufferPadded>("V2"),
+        stage62_variant<lowlat::SpscRingBufferCached>("V3"),
+        stage62_variant<MutexRingBuffer>("MutexRing"),
+        stage62_variant<MutexStdQueue>("MutexStdQueue"),
+    }};
+    benchmark::AddCustomContext("suite", smoke ? "stage62_smoke" : "stage62");
+    benchmark::AddCustomContext("roundtrip_payload_bytes", std::to_string(sizeof(Sequence)));
+    benchmark::AddCustomContext("roundtrip_warmup", std::to_string(smoke ? kSmokeWarmup : kWarmup));
+    benchmark::AddCustomContext("roundtrips_per_run", std::to_string(smoke ? kSmokeCount : kLatencyCount));
+    benchmark::AddCustomContext("roundtrip_in_flight", "1");
+    benchmark::AddCustomContext("stage62_repetitions", std::to_string(smoke ? 1 : kRepetitions));
+    benchmark::AddCustomContext("mutex_bytes", std::to_string(sizeof(std::mutex)));
+    benchmark::AddCustomContext("std_queue_container_bytes",
+                                std::to_string(sizeof(std::queue<Sequence>::container_type)));
+    for (const auto& variant : variants) {
+        const std::string name = variant.name;
+        benchmark::AddCustomContext(name + "_bytes", std::to_string(variant.bytes));
+        benchmark::AddCustomContext(name + "_align", std::to_string(variant.alignment));
+    }
+    if (!smoke) {
+        benchmark::RegisterBenchmark("TimerSanity", timer_sanity, pinning.producer)
+            ->UseManualTime()->Iterations(1)->Repetitions(1)->Unit(benchmark::kMillisecond);
+    }
+    for (std::size_t run = 0; run < (smoke ? 1 : kRepetitions); ++run) {
+        for (std::size_t index = 0; index < variants.size(); ++index) {
+            const auto& variant = variants[(run + index) % variants.size()];
+            const auto suffix = std::string(variant.name) + "/run_" + std::to_string(run + 1);
+            if (!smoke) {
+                benchmark::RegisterBenchmark("Stage62Throughput/" + suffix, variant.throughput, pinning)
+                    ->UseManualTime()->Iterations(1)->Repetitions(1)->Unit(benchmark::kMillisecond);
+            }
+            benchmark::RegisterBenchmark("RoundTrip/" + suffix, variant.pingpong, pinning, smoke)
+                ->UseManualTime()->Iterations(1)->Repetitions(1)->Unit(benchmark::kMillisecond);
+        }
+    }
+}
+
+bool deadline_is_enforced(const Pinning& pinning) {
+    try {
+        static_cast<void>(roundtrip<lowlat::SpscRingBuffer>(pinning, 1, 1, std::chrono::seconds(0)));
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) == "Transfer cancelled or deadline exceeded") {
+            return true;
+        }
+        throw;
+    }
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -447,7 +721,18 @@ int main(int argc, char** argv) {
         benchmark::AddCustomContext("throughput_elements_per_run", std::to_string(kThroughputCount));
         benchmark::AddCustomContext("latency_elements_per_run", std::to_string(kLatencyCount));
         benchmark::AddCustomContext("named_runs_per_queue_and_workload", std::to_string(kRepetitions));
-        register_runs(pinning);
+        const char* setting = std::getenv("LOWLAT_SPSC_MODE");
+        const std::string_view mode = setting ? setting : "legacy";
+        if (mode == "legacy") {
+            register_runs(pinning);
+        } else if (mode == "stage62" || mode == "smoke") {
+            if (mode == "smoke" && !deadline_is_enforced(pinning)) {
+                throw std::runtime_error("Smoke cancellation check failed");
+            }
+            register_stage62(pinning, mode == "smoke");
+        } else {
+            throw std::invalid_argument("LOWLAT_SPSC_MODE must be legacy, stage62, or smoke");
+        }
         benchmark::RunSpecifiedBenchmarks();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
