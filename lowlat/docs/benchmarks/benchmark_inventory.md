@@ -23,7 +23,9 @@ documents the unified wrapper and native commands.
 | Median and tail percentiles | COMPLETE | Archived latency distributions include tail percentiles. The timer's batch statistics and timestamp-gap percentiles describe different quantities. |
 | CPU model, compiler version, and flags with every result | PARTIALLY COMPLETE | Historical context is split between native outputs, the design notes, and logger JSON. The old standalone timer emits no environment metadata. Fresh runs capture the available common metadata alongside native results. |
 | Reproduce statistical summaries from archived evidence | COMPLETE | The Stage 3–5 archives retain named runs, and CSV/JSON agreement and report regeneration are checked. The Stage 1 timer summary in design notes has no standalone per-run archive in this directory. |
-| Consolidated explanation of why each optimization helped or did not | PARTIALLY COMPLETE | Component explanations exist. The consolidated Stage 6 comparison and the missing workloads remain pending. |
+| Consolidated explanation of why each optimization helped or did not | COMPLETE | The [generated summary](benchmark_summary.md) and Stage 6 design notes analyze the verified workloads and limits. |
+| Permanent Stage 6 evidence archival | PENDING | Verified fresh directories and backups exist; lossless archival is deferred to Step 6.5. |
+| Stage 6 final closeout | PENDING | Step 6.5 will recheck the archive and inventory. |
 
 ## Workloads and preserved results
 
@@ -167,7 +169,7 @@ the forced deadline check and all five 10,000-sample ping-pong workloads.
 Their timings are outside the Release tables. The workflow verifier now
 expects 196 Clang and 215 GCC cases and requires the new FIFO stress case.
 Both verifier branches were checked, using the ASan+UBSan inventory as
-the GCC branch fixture. Hosted CI for the update remains pending.
+the GCC branch fixture. Hosted CI later passed for this commit. [Step 6.2 TSan run](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49507120720)
 
 ## Stage 6.3 steady_clock versus TSC
 
@@ -280,12 +282,48 @@ benchmark executables and the new Stage 6.3 target built. The CI verifier
 expects 201 Clang and 220 GCC tests and requires the pinned-read test.
 Both verifier branches accepted the expected inventory and rejected
 missing and skipped cases. The GCC branch was exercised with the
-ASan+UBSan inventory as a fixture. Hosted CI for the update remains
-pending.
+ASan+UBSan inventory as a fixture. Hosted CI later passed for this commit.
+[Step 6.3 TSan run](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49512544468)
 
-## Deferred work
+## Stage 6.4 verification and archival plan
 
-- **6.4 — Consolidated analysis.** Compare like-for-like measured workloads
-  across the completed suite and document benefits, regressions and limits.
-- **6.5 — Final verification and documentation.** Verify the added
-  workloads and archives and close the Stage 6 README checklist.
+The [consolidated summary](benchmark_summary.md) is generated from the
+validated individual runs. The original fresh directories and their
+persistent backups have byte-identical manifests and all listed files
+passed SHA-256 verification in both locations. The backups are at
+
+- `~/lowlat-benchmark-backup/fresh-20261215T090655Z-IjmoFXJn` for Stage 6.2.
+- `~/lowlat-benchmark-backup/fresh-20261215T094459Z-c9KdKpxd` for Stage 6.3.
+
+```bash
+stage62="$HOME/lowlat-benchmark-backup/fresh-20261215T090655Z-IjmoFXJn"
+stage63="$HOME/lowlat-benchmark-backup/fresh-20261215T094459Z-c9KdKpxd"
+(cd "$stage62" && sha256sum --check SHA256SUMS)
+(cd "$stage63" && sha256sum --check SHA256SUMS)
+python3 lowlat/scripts/benchmark_summary.py --stage62 "$stage62" --stage63 "$stage63" \
+  > /tmp/lowlat-benchmark-summary.md
+cmp /tmp/lowlat-benchmark-summary.md lowlat/docs/benchmarks/benchmark_summary.md
+```
+
+The Stage 6.3 raw stream contains 30,000,000 little-endian uint64 samples
+and is 240,000,000 bytes (228.88 MiB). It exceeds GitHub's 100 MiB
+regular-file limit. The largest other Stage 6.3 output is its 237,836-byte
+disassembly, and the Stage 6.2 run JSON is 50,762 bytes. Neither exceeds
+that limit. [GitHub file size limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github#file-size-limits)
+
+For Step 6.5, retain the small CSV, JSON, metadata, index, and manifest
+files alongside a reference to a losslessly compressed raw payload.
+A compressed release asset or separate artifact store can keep the large
+stream out of regular Git history. Record the compressed object's hash,
+retain the original SHA-256 manifest, and verify a fresh extraction
+against the original manifest before publishing an archive. Keep the
+current verified backups until that round trip succeeds. No archival
+object was created in Step 6.4.
+
+The production code, benchmark sources, and test/CI configuration are
+unchanged from Step 6.3. The successful local inventories of 214 Release,
+220 ASan+UBSan and 201 Clang TSan tests remain applicable. Step 6.4
+revalidated those artifacts and did not rerun the suites.
+
+**Remaining Step 6.5 work** is final verification, permanent evidence
+archival, and closing the Stage 6 checklist.

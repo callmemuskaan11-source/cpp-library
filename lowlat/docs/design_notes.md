@@ -1399,3 +1399,271 @@ This hosted result applies to the benchmark commit.
 | Mutex + fprintf comparison | PASS | Validated reference, matched workloads, five repetitions per configuration. |
 | README completion criterion | PASS | Hot-path latency measured and compared. |
 | Aspirational tens-of-nanoseconds target | BLOCKED | The best controlled median is about one observed clock tick, leaving sub-tick typical latency unresolved. |
+
+# Stage 6 — Consolidated benchmarks and analysis
+
+## Methodology and headline results
+
+The [generated results](benchmarks/benchmark_summary.md) trace each value
+to a verified archive or fresh run. The generator checks the manifests and
+existing validators before aggregating individual runs. Medians give each
+run equal weight. The latency percentiles are medians of per-run estimates,
+with no pooling across runs. Ratios divide candidate throughput by baseline
+throughput and baseline duration by candidate duration. A ratio below one
+favors the baseline.
+
+| Matched workload | Baseline | Candidate | Ratio |
+|---|---:|---:|---:|
+| Stage 6.2 streaming SPSC, mutex + std::queue vs. V3 | 5.021 M elements/s | 220.061 M elements/s | 43.830× |
+| Stage 6.2 round-trip p99, mutex + std::queue vs. V3 | 4,672 ns | 1,648 ns | 2.835× |
+| Stage 4 immediate uint64_t create/destroy, new/delete vs. MemoryPool | 57.280 M pairs/s | 122.056 M pairs/s | 2.131× |
+| Stage 4 same workload, amortized wall time | 17.46 ns/pair | 8.19 ns/pair | 2.131× |
+| Stage 5 controlled successful-call p99, sync vs. async | 1,552 ns | 274 ns | 5.664× |
+| Stage 5 controlled throughput, delivered records, sync vs. async | 2.831 M/s | 0.651 M/s | 0.230× |
+| Stage 6.3 empty bracket batch cost, steady clock vs. ordered TSC | 42.076 ns/op | 32.272 ns/op | 1.304× |
+
+Stage 6.2 is the primary SPSC comparison. Stage 3 one-way latency is kept
+separate. Stage 4 and Stage 5 use their respective historical workloads.
+Stage 6.3 uses its own steady-clock reference to time every batch, including
+the TSC operations. These runs share an environment family, with different
+measurement boundaries and instrumentation.
+
+| Execution | Environment and placement | Measurement boundary |
+|---|---|---|
+| Stage 3 historical SPSC | GCC 13.3, CMake 3.28.3, Google Benchmark 1.9.1; producer CPU 0, consumer CPU 2 | Bulk stream throughput and separately timed one-way message transfer. |
+| Stage 4 historical pool | Same compiler, CMake and Google Benchmark versions; one thread verified on CPU 2 | One create/destroy pair in the throughput denominator; separate split-operation and whole-pair samples. |
+| Stage 5 historical logger | Same compiler, CMake and Google Benchmark versions; worker CPU 2, producer CPUs 0/1/3 | Timed producer calls; separate uninstrumented submission throughput and end-to-end delivered throughput. |
+| Stage 6.2 fresh SPSC | Same compiler, CMake and Google Benchmark versions; CPUs 0 and 2 verified on separate guest cores | Bulk sequence transfer or one request/reply per sample. Both timestamps for round trip are read by the initiator. |
+| Stage 6.3 fresh timer | GCC 13.3 and CMake 3.28.3; standalone executable verified on CPU 0 | Steady-clock-bracketed batches; consecutive gaps and empty brackets collected separately. |
+
+The recorded machine was an Intel Core i7-5600U with two guest-visible
+cores and four logical CPUs, Ubuntu 24.04.5 LTS and WSL2 kernel
+6.18.58.1. The performance builds used C++17,
+`-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`, with sanitizers disabled.
+The archive retains the historical benchmark contexts and the fresh
+manifests include actual compile and link commands. The logger used ext4
+temporary files and different default buffers: a 4,096-byte stdio buffer
+in the probe and an 8,192-byte libstdc++ file-buffer default. The other
+measurements do not have that file-output workload. Warm-up and named
+repetitions follow each workload's own protocol. No host frequency or
+turbo settings were changed, and the guest exposed no readable controls
+in the fresh runs.
+
+## SPSC throughput and latency
+
+The ring reserves fixed inline storage. A power-of-two capacity permits a
+mask for the storage slot, while unsigned logical head and tail indices
+advance and wrap under modular arithmetic. The producer and consumer each
+use relaxed access to their own index. Release publication of a produced
+slot pairs with the consumer's acquire before it reads or destroys that
+slot. The consumer in turn releases a reclaimed slot, which the producer
+acquires before reuse. This separates slot lifetime and handoff from
+physical wraparound.
+
+V2 separates index cache lines, which can keep writes to one index from
+invalidating a line containing the other's index. V3 also caches the remote
+index on the local side and refreshes it when a cached boundary would
+otherwise indicate full or empty. A producer or consumer can therefore
+transfer several values without reloading that remote index. These are
+implementation mechanisms; no hardware counters in this measurement
+isolated misses, invalidations, or coherence traffic.
+
+The fresh run verified 250 million transfers and 25 million round trips.
+V2 throughput was 81.082 M/s versus V1's 72.703 M/s, an 11.5% increase.
+Its round-trip median rose from 458 to 548 ns. V3 reached 220.061 M/s,
+2.71× V2, and reduced V2's round-trip p50 from 548 to 366 ns and p99.9
+from 14,912 to 11,776 ns. All three SPSC versions recorded the same
+1,648 ns median p99. The streaming workload can use a prefix of published
+slots before refreshing the remote index. The ping-pong workload permits
+only one outstanding request and must hand off in both directions every
+time. A change that helps steady streaming need not improve that handshake
+or its scheduling tails. Variation between the five runs is visible in
+the generated minimum and maximum columns.
+
+Both references lock a mutex per operation. The mutex ring keeps inline
+preallocated slots; the bounded std::queue uses its default deque and can
+manage dynamic storage during the run. Their fresh medians were 5.632 and
+5.021 M/s respectively, while their round-trip p50 values were 1,736 and
+1,712 ns. Neither the lock cost nor deque storage cost was independently
+isolated. V1, V2, V3, and mutex ring used 8,208, 8,320, 8,320, and 8,248
+inline bytes at capacity 1,024. The std::queue reference's 120 inline
+bytes include a 40-byte mutex and 80-byte deque object and exclude
+dynamic storage and allocator overhead. A ping-pong pair contains two
+queue objects.
+
+## Memory pool throughput and operation timings
+
+The pool reserves contiguous slots and reuses each free slot's storage for
+an intrusive free-list link. Release create/destroy takes constant work in
+the pool to pop or return one slot. Construction and destruction run in
+place and still incur the element's own work. The established slot path
+needs no general-purpose allocator request from the pool itself. Debug
+checks validate ownership and occupancy. The ownership contract is
+single-threaded, so these measurements neither include nor establish
+performance under allocator contention. Contiguous reuse can improve
+locality, but the benchmark did not isolate it. The heap baselines can
+reuse allocator caches; an individual new/delete pair need not enter the
+kernel or acquire a global lock.
+
+The matched immediate uint64_t workload measured 122.056, 57.280 and
+59.608 million pairs/s for pool, new/delete and std::allocator. The pool's
+8.19 ns/pair versus new/delete's 17.46 ns/pair is an aggregate wall-time
+cost. The pool led new/delete in all five workloads, with its largest
+measured ratio, 3.330×, at batch 128. The [summary](benchmarks/benchmark_summary.md)
+includes batch 16, 128 and 1,024, the 64-byte payload, and independent
+allocate/construct, destroy/deallocate and whole-pair distributions.
+
+Split-operation p50 was zero and p99 was 94 ns for all three strategies.
+Complete-pair p99 was also 94 ns for all three, with p99.9 of 94 ns for
+the pool, 187 ns for new/delete and 94 ns for std::allocator. With the
+independent timer check reporting 94 ns at p99 and p99.9, these quantized
+observations do not establish individual-operation tail superiority.
+Fewer allocation requests reduced measured aggregate work for these
+payloads, while construction, destruction, clock reads and scheduling
+still affect individual tails.
+
+Release and ASan+UBSan observed zero replacement-operator requests for
+one million allocation-free uint64_t create/destroy pairs. The
+element-owned positive case observed one acquisition and one release.
+That test demonstrates the pool's established slot behavior within the
+instrumented scope and leaves room for a user element to allocate. The
+1,024-slot pools reserve 8,336 bytes for the eight-byte payload and 65,680
+bytes for the 64-byte payload. That fixed reservation and exhaustion
+policy are costs of predictable slot reuse.
+
+## Asynchronous logger call cost and delivery
+
+Stage 5 verified 130 runs, 56 million measured attempts, and 36,508,973
+deliveries. The worker performs deferred formatting and writes to the
+file. A first registration creates one producer-owned SPSC queue and
+establishes a thread-local identity lookup; an established call bypasses
+registry locking. The tracked producer path recorded zero replacement
+allocation and deallocation requests for a million accepted single-producer
+entries and 400,000 accepted entries across four producers. The tracker
+does not cover direct malloc/free or worker-side work. Each submission
+still shares the admission CAS and release RMW, and the worker visits up
+to 64 records per queue before moving on. The benchmark did not isolate
+the gate's contribution to scaling.
+
+The controlled single-producer workload used 256-attempt bursts and
+flushed between bursts outside call timing. Both strategies delivered
+every record. Async mean/p50/p90/p99/p99.9 were 108.99/92/183/274/732 ns;
+sync measured 384.92/274/458/1,552/13,440 ns. Async successful calls
+returned sooner in this comparison. Acceptance means queued for the async
+logger and buffered submission for the sync reference. Neither is a
+measure of elapsed time to delivery or physical durability. Deferring
+formatting moves work to the worker, whose service rate still limits
+sustainable output. The formatters and buffering differ as well.
+
+For the same controlled latency workload, async delivered 0.577 M/s and
+sync 2.272 M/s. For the independent controlled throughput workload they
+delivered 0.651 and 2.831 M/s, respectively, with zero drops. In the
+unrestricted throughput runs the async full rate ranged from 92.03% to
+95.26%. The two-producer configuration was a delivery-rate exception
+(0.927 M/s async versus 0.755 M/s sync), with 93.97% async full rejection.
+Most configurations favored sync delivery. Drop-newest lets the producer
+return promptly when the worker cannot keep up, at the cost of recording
+fewer entries. It also changes which calls appear in successful-call
+latency distributions. Counting failed attempts as delivered work would
+overstate throughput.
+
+Queues of 16, 128, 1,024 and 4,096 entries use 1,664, 11,520, 90,368 and
+360,704 bytes per producer state. In the capacity sweep, 4,096 reduced
+drops to 80.19% and raised accepted rate to 1.378 M/s, but shutdown took
+3.939 ms versus 0.626 ms at 1,024. The 128-slot case delivered 1.213 M/s,
+above the 4,096-slot case's 1.084 M/s. More slots can absorb a burst and
+increase the backlog that must later drain. They do not make the consumer
+faster. The four- and eight-producer placements oversubscribed the three
+producer CPUs, and the worker had its own guest CPU. Producer queues and
+TLS metadata can accumulate with short-lived threads under the current
+lifetime rules. These factors limit extrapolation to other deployments.
+
+## Timer overhead and calibration
+
+The standalone comparison verified guest CPU 0, 120 batches, and 30
+million timestamp-gap or empty-bracket samples. CPUID reported RDTSC,
+RDTSCP, SSE2 and a hypervisor, without invariant TSC or usable frequency
+leaves. Linux exposed `constant_tsc` and `tsc_known_freq` but no
+`nonstop_tsc` in the recorded flags, and user-mode TSC reads were
+permitted. This is a virtualized TSC environment. The OS labels do not
+guarantee that its tick rate against the guest reference stays stable.
+
+Raw RDTSC is not serializing. The Intel ordered read uses
+LFENCE/RDTSC/LFENCE. The ordered end uses RDTSCP/LFENCE. RDTSCP waits for
+earlier instructions and loads before reading the counter and AUX; the
+following LFENCE holds later execution. These sequences do not establish
+global visibility of prior stores. The compiler memory clobber prevents
+memory motion by the compiler and does not act as a hardware fence.
+AUX was used as a consistency check alongside verified CPU placement.
+It is OS-programmed and not a universal CPU index.
+
+The independently timed median batch costs were 20.858 ns for steady
+clock, 7.413 ns for raw RDTSC, 13.801 ns for ordered RDTSC and 17.074 ns
+for ordered RDTSCP. Whole brackets cost 42.076 ns steady and 32.272 ns
+ordered TSC. The raw read's lower cost comes with weaker ordering, and
+neither single-read cost measures the complete bracket. The table's
+nanoseconds come from the steady-clock outer interval, so those overhead
+comparisons remain valid without calibrated TSC conversion.
+
+Calibration used five roughly 120 ms intervals before and after the run.
+The reference endpoint is the midpoint of steady-clock timestamps around
+each TSC read. Comparing actual reference durations with raw tick
+differences produced median apparent rates of 2.740180065 GHz before
+and 2.802854117 GHz after. The 2.287% combined spread exceeded the
+0.5% criterion. TSC ticks remain raw ticks in gap and bracket
+distributions, and conversion into nanoseconds is blocked for this run.
+TSC ticks are not core execution cycles. The raw values distinguished
+successive reads that often tied in steady clock, but there is no verified
+resolution advantage in common time units. Earlier measurements are
+unchanged. The production Timer retains its portable steady-clock
+semantics and the logger latency target remains unresolved.
+
+## Histogram accuracy and measurement uncertainty
+
+LatencyHistogram has fixed storage for 7,424 counters. It records
+0–255 exactly and groups larger values into 128 sub-buckets per power of
+two. A fixed-step bucket computation, one bucket update and constant
+aggregate work let `record()` run without allocating. The total count
+saturates, additional samples are ignored at saturation, the sum uses
+two unsigned words with carry, and an overflowing merge is rejected
+before any state changes. A valid merge combines bucket frequencies and
+exact aggregates. Percentiles scan cumulative counts to find a nearest
+rank and return the selected bucket's lower bound, clamped to the
+recorded minimum. The established grouped-value approximation is below
+0.78125% at the selected rank; floating-point rank rounding can separately
+change which rank is selected. Stage 2 verified boundaries, known and
+seeded distributions, merge and self-merge, and saturation. There is no
+standalone histogram throughput benchmark in this evidence.
+
+Bucket error applies to measured samples. Timer granularity, bracket
+cost, scheduling, and instrumentation change those samples before the
+histogram sees them. A zero says that two readings tied; it is not a
+zero-cost operation. p99 and p99.9 matter because occasional delays can
+consume the time budget even when the median is small. In this guest,
+scheduling interruptions, oversubscription and coarse reads can shape
+those tails, and guest affinity does not reserve host cores. Neither
+histogram precision nor affinity removes that uncertainty.
+
+## Engineering trade-offs and lessons
+
+The benchmark results describe the given workloads. Streaming throughput,
+a single handoff, a successful producer call, and a delivered output are
+different boundaries. Keeping them separate shows where a change removes
+work, where it amortizes coordination, and where it transfers work across
+threads. The fixed-capacity choices reserve more memory up front and make
+backpressure explicit. They also limit capacity and can retain memory for
+rare peaks. Debug checks and sanitizer coverage increase confidence in
+the tested operations without proving all possible executions or giving
+a production latency guarantee.
+
+| Priority | Observed limitation | Investigation and possible effect | Validation |
+|---|---|---|---|
+| 1 | Async formatted delivery lagged sync in most runs. | Profile the worker and compare faster numeric formatting such as to_chars and batched file writes. They could reduce work per record. | Match payload formatting and buffering; compare output correctness, successful-call tails, delivery, and drain time at equal acceptance. |
+| 2 | Logger concurrency shares an admission RMW and observed tail behavior depends on placement. | Measure contention, then investigate reducing shared admission traffic while preserving shutdown ordering. | Use equal-affinity 1/2/4/8-producer runs, contention counters where available, and shutdown stress plus TSan. |
+| 3 | Larger queues increased memory and sometimes drain time; short-lived producers retain their states. | Tune queue sizes against observed bursts and investigate safe producer-state reclamation after last use. | Measure zero-drop and saturation workloads, queue residence, retained memory, drain time, and reclamation races. |
+| 4 | Guest scheduling and differing cache behavior obscure causes. | Repeat on native Linux and collect hardware counters for cache misses, coherence where supported, and scheduling. | Hold workload and placement fixed and match versions across runs; compare counters and run-level distributions. |
+| 5 | WSL2 calibration drift blocked TSC conversion. | Calibrate on a suitable native environment and check pre/post stability against the portable clock. | Repeat the pinned long-interval calibration and controlled intervals; only then compare timing resolution in common units. |
+
+The [benchmark inventory](benchmarks/benchmark_inventory.md) records the
+verified evidence, current workflow status, and the remaining Stage 6.5
+archival and closeout work.
