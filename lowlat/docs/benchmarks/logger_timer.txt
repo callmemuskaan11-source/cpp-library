@@ -1,0 +1,6 @@
+cpu=0
+batched_average_ns=24.1665
+zero_deltas=692424
+min_positive_ns=91
+count,min,mean,p50,p90,p99,p99.9,max
+1000000,0,45.9255,0,92,92,274,2686475

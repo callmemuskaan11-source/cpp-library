@@ -907,3 +907,495 @@ and does not prove race freedom for all possible executions.
 | Combined README completion criterion | PASS | Correctness and allocator performance verified for the tested configurations and workloads. |
 
 Per-thread pools and cross-thread slot return are optional stretch goals.
+
+# Stage 5 — Asynchronous Logger
+
+## Architecture and submission contract
+
+Synchronous logging puts formatting, stream locking, and potentially blocking
+output on the caller's critical path. AsyncLogger moves formatting and file
+output to one background worker. Each producer thread owns the write side of a
+separate cached SPSC ring. The fixed default capacity is 1,024 entries, and
+custom capacities must be nonzero powers of two. A producer does one queue
+attempt without waiting for a free slot.
+
+```mermaid
+flowchart LR
+    P1[Producer thread 1] --> Q1[Producer 1 SPSC queue]
+    P2[Producer thread 2] --> Q2[Producer 2 SPSC queue]
+    PN[Producer thread N] --> QN[Producer N SPSC queue]
+    R[Registry owns stable queue states] -. membership snapshot .-> W
+    Q1 --> W[Single background worker]
+    Q2 --> W
+    QN --> W
+    W --> F[Deferred formatting and buffered file output]
+```
+
+A thread-local hash map indexes borrowed producer-state pointers by a logger's
+non-reused identity. `prepare_producer()` establishes this lookup explicitly
+for the calling thread. The first submission can also register automatically.
+Registration allocates a producer state, inserts the TLS entry, and adds
+ownership to the registry under its mutex. If ownership insertion throws, the
+TLS entry is erased. The registry owns states through stable heap addresses,
+so vector growth preserves the pointers. The worker refreshes its private
+membership snapshot when it notices an addition. A successful established
+lookup bypasses the registry mutex.
+
+The worker checks the queues in registry order each pass, consuming up to
+64 entries per queue before visiting the next. This bounds the work per visit
+when a producer stays busy. A pass with no consumed entries sleeps for
+100 microseconds before polling again. This interval and scheduling can delay
+delivery. Each producer has FIFO ordering, with interleaved file output across
+producers and no global chronological order. The worker owns a buffered file
+stream opened in truncate mode during construction.
+
+## API and format lifetime
+
+This complete C++17 example uses literal formats and joins every caller before
+the logger leaves scope. Build it with
+`c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -Ilowlat/include example.cpp -o example`.
+
+```cpp
+#include <lowlat/async_logger.hpp>
+
+#include <exception>
+#include <iostream>
+#include <future>
+
+int main() {
+    try {
+        lowlat::AsyncLogger<> logger("app.log");
+        if (!logger.prepare_producer()) {
+            return 1;
+        }
+
+        const auto produce = [&logger](unsigned id) {
+            if (logger.prepare_producer()) {
+                LOG_INFO(logger, "producer {} ready {}", id, true);
+            }
+        };
+        // Async futures join their producers, including during unwinding.
+        auto first = std::async(std::launch::async, produce, 1u);
+        auto second = std::async(std::launch::async, produce, 2u);
+        first.get();
+        second.get();
+
+        const bool started = logger.log(lowlat::LogLevel::Info, "started");
+        LOG_DEBUG(logger, "checkpoint");
+        LOG_INFO(logger, "order {} filled at {}", 42u, 10.5);
+        LOG_WARN(logger, "{{retry}} count {}", 2);
+        LOG_ERROR(logger, "connected {}", false);
+
+        switch (logger.log_result(lowlat::LogLevel::Info, "final index {}", 3u)) {
+        case lowlat::LogSubmission::Accepted: break;
+        case lowlat::LogSubmission::Full: std::cerr << "queue full\n"; break;
+        case lowlat::LogSubmission::Stopped: std::cerr << "logger stopped\n"; break;
+        case lowlat::LogSubmission::Failed: std::cerr << "worker failed\n"; break;
+        }
+
+        logger.flush();
+        logger.stop();
+        std::cout << "started=" << started << " drops=" << logger.dropped_count() << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+```
+
+`log()` and the macros return true for an accepted submission. Zero through
+four arguments are captured by value. Supported types are signed or unsigned
+integral values that fit their respective 64-bit storage, `bool`, `float`,
+and `double`. Strings, pointers, and other unsupported arguments are rejected
+at compile time. The format itself must be a null-terminated character array
+whose contents and storage stay valid and unchanged through consumption.
+Accepting an array reference does not guarantee static storage duration.
+String literals satisfy the lifetime requirement. For caller-owned arrays,
+keep the array alive and unchanged through a successful covering flush or
+stop, and synchronize any concurrent access.
+
+Each `{}` consumes the next argument. `{{` and `}}` emit literal braces.
+Unsupported brace syntax and missing or excess arguments produce
+`[FORMAT ERROR]`. Unknown levels produce `UNKNOWN`. CR and LF are escaped as
+`\r` and `\n`, leaving one physical output line per entry. Floating-point
+arguments use classic-locale default formatting with the captured type's
+`max_digits10` precision. The timestamp comes from the steady clock in
+nanosecond units with an unspecified epoch.
+
+## Synchronization and lifecycle
+
+| Shared state | Access and ordering |
+|---|---|
+| Admission gate | One 64-bit atomic contains a closed bit, a failed bit, and 62 active-count bits. The initial read is relaxed. |
+| Successful admission CAS | Acquire/release increment reads the preceding gate modification. The maximum-count check prevents carry into the flags. |
+| Failed CAS | Relaxed failure refreshes the speculative state for a retry. It acquires no admission. |
+| Admission release | Each successfully admitted call has one RAII decrement using an acquire/release RMW, including on full-queue and exception exits. |
+| Closure and failure bits | Stop publishes closure with an acquire/release OR. Worker failure sets both bits with the same ordering. Flags are monotonic and these operations preserve active count. |
+| Registry publication | The mutex protects the owning vector. A release count store announces registration and the worker compares an acquire load against its private snapshot size. Refresh locks the registry. |
+| SPSC publication | Placement construction precedes the producer's release tail store. The worker acquires the tail before reading the slot. It ends the slot lifetime before releasing the head, which the producer acquires before reuse. Cached indices retain these boundaries. |
+| Accepted sequence | The sole producer uses a relaxed read and publishes its increment with release after a successful push. Flush reads targets with acquire. |
+| Processed sequence | Only the worker accesses this counter. It advances after successful stream insertion and is used to service flush targets. |
+| Flush request and acknowledgment | The flush mutex protects targets and pending state. The lifecycle mutex permits one active request. The worker clears pending under the flush mutex after successful stream flush and notifies the waiter. |
+| Drop counters | Each producer writes its own saturating count with relaxed operations. Registry traversal is under the registry mutex. Live counts can mix observations, while synchronized quiescent totals are exact up to saturation. |
+| Worker exception publication | The worker saves the exception and marks the gate closed and failed under the flush mutex, then notifies. A waiter sees the exception under that mutex. After join, the caller can read the saved exception via join synchronization. |
+| Shutdown completion | The worker acquires closed with zero active admissions and refreshes and drains its final snapshot on the successful path. `stop()` waits for admitted calls to settle and joins, including after worker failure. |
+
+A producer's registration and final queue publication are sequenced before its
+release decrement. Every later gate RMW reads the preceding gate modification
+with acquire semantics and releases the accumulated happens-before ordering.
+The worker's acquire load of closed and zero therefore sees all admitted
+producers' publications before final membership refresh and drain. If
+closure wins first in modification order, an admission CAS against the
+earlier open value cannot succeed. If admission wins first, its active count
+keeps the worker from reaching the final drain until the call exits. These
+two cases ensure no producer can publish after the successful final drain.
+
+| Submission result | Meaning |
+|---|---|
+| `Accepted` | The entry was queued. A later output failure can still prevent delivery. |
+| `Full` | Drop newest. Previously queued entries remain, and this producer's full counter increments up to saturation. |
+| `Stopped` | The admission gate was closed for shutdown. |
+| `Failed` | The admission gate reports worker failure. |
+
+Registration and counter-exhaustion exceptions propagate without counting as
+full drops. The accepted sequence refuses another push once exhausted, so
+flush comparisons never depend on wrapping sequence numbers. Gate admission
+cannot overflow into the flag bits. The identity allocator refuses exhaustion
+instead of reusing an identity.
+
+Flush acquires completed admission releases with an acquire/release no-op
+RMW, then captures registry membership and per-producer accepted sequences.
+A successful request covers those targets. Calls that overlap the snapshot
+may be included and later registrants are outside it. The worker can
+acknowledge while a queue still contains later entries. The waiter checks
+pending state or worker failure under the mutex, handling spurious wakeups and
+notifications that arrive before it sleeps. Public flush and stop operations
+serialize on the lifecycle mutex. The lock order for a flush snapshot is
+lifecycle, flush, registry. The worker refreshes its registry snapshot
+separately from flush service, and registration takes only the registry
+mutex. Stop joins without holding either the registry or flush mutex.
+
+A successful stop writes remaining accepted entries, flushes, closes, and
+joins. Flush and stop rethrow a saved worker error and a repeated stop
+continues to report it. The nonthrowing destructor settles admissions and
+joins, reporting an unreported worker error to stderr. Destruction requires
+external synchronization with **every caller**, even though explicit stop
+can overlap submissions and other lifecycle operations. Buffered flush and
+close provide stream completion. Physical storage durability would require
+a separate contract.
+
+## Footprint and review
+
+| Item | Measured x86-64 size |
+|---|---:|
+| LogLevel | 1 B |
+| LogArgument | 16 B |
+| LogEntry | 88 B |
+| Default cached queue | 90,240 B |
+| AsyncLogger<> | 384 B |
+| Default per-producer state | 90,368 B |
+| Admission atomic in its reserved cache line | 8 B |
+| Producer statistics region | 64 B |
+| Worker processed region | 64 B |
+| Flush target | 16 B |
+
+| Queue capacity | Cached queue bytes | Producer state bytes |
+|---:|---:|---:|
+| 16 | 1,536 | 1,664 |
+| 128 | 11,392 | 11,520 |
+| 1,024 | 90,240 | 90,368 |
+| 4,096 | 360,576 | 360,704 |
+
+Each entry embeds four tagged argument slots. Padding and cache-line
+alignment separate the SPSC indices, producer statistics, worker progress,
+and shared admission RMWs from unrelated writes. Every registered producer
+adds a full queue and its counters. Further memory includes the registry
+owner vector, worker snapshot pointers, flush targets, and TLS map nodes and
+buckets. Queues of exited producer threads survive until logger destruction.
+TLS metadata for past logger identities survives until thread exit. Allocation
+overhead, stream buffers, and worker stack costs are separate from these
+sizes. A process with many short-lived producers must budget for retention.
+
+Final source review found no production defect requiring a change. The
+tagged union constructs the appropriate active member and tests its tag before
+reading; the C++17 trivially copyable entry preserves the representation
+through queue transfer. Queue placement construction, published indices, and
+slot destruction protect lifetime and reuse. Identity uniqueness prevents
+stale TLS pointers being selected after an address is reused. The worker owns
+its stream and joins before owned state is released. Output opening and
+worker startup use RAII, and worker exception handling preserves admission
+settlement. The lifecycle and mutex analysis assumes callers observe the
+format and object lifetime contracts.
+
+The optimized benchmark binary showed an admission `lock cmpxchg`, exit
+`lock subq`, established TLS lookup, and SPSC publication stores. It placed
+formatting and file output on the worker path and global allocation and
+registry locking on cold registration branches. Ordinary producer
+instantiations had no test-hook calls. The shared gate still permits CAS
+retries and cache-line contention, and the clock call has platform-dependent
+cost. Established submission has neither a capacity wait nor a wait-free
+latency guarantee.
+
+## Concurrency and allocation evidence
+
+Step 5.5 exercised eight producers with 125,000 accepted entries each.
+Each full stress run delivered all one million with zero missing or duplicate
+records, correct deterministic payloads, FIFO within each producer, and exact
+full-drop accounting. Tests covered queue capacities 1, 2, 16, 128, and
+1,024; 40 flush calls across 20 verified boundaries; 12 controlled shutdown
+schedules; 100 same-address lifecycles; and 64 short-lived producer threads
+with independent queues. The targeted suite completed 110 Release
+executions across five repetitions and 66 Clang TSan executions across three
+repetitions with zero unexpected failures, skips, or timeouts. Registration
+allocation failure was reviewed for rollback and admission release without
+fault injection. Sanitizers observe executed paths and interleavings.
+
+| Step 5.6 measured producer operation | Allocation / deallocation requests |
+|---|---:|
+| First explicit preparation | 4 / 0 |
+| First automatic registration with an existing TLS map | 3 / 0 |
+| 2,000 repeated preparations | 0 / 0 |
+| One million accepted messages from one producer | 0 / 0 |
+| Four producers with 400,000 accepted messages total | 0 / 0 on each producer |
+| 100,000 forced full-queue rejections, followed by recovery | 0 / 0 |
+| Macro calls and alternating between prepared loggers | 0 / 0 |
+| Stopped and failed rejections | 0 / 0 |
+
+Both Release and ASan+UBSan observed these counts. The isolated replacement
+operator harness tracks scalar, array, aligned, nothrow, and sized-deallocation
+requests through a thread-local slot. Ordinary and aligned positive controls
+used volatile function pointers to keep requests observable. Before and after
+the submission workloads each control recorded one allocation/deallocation
+pair. Nested-scope and second-thread controls verified restoration and
+isolation. Producer counts exclude the background worker. Direct malloc/free,
+custom allocators, operating-system allocation, and untracked threads are
+outside the measurement. Initial registration, the background formatter,
+caller argument evaluation, and exceptional paths can allocate.
+
+## Benchmark methodology and evidence
+
+The fresh Release run completed all 130 cases across five repetitions per
+configuration, with 56,000,000 measured attempts and 36,508,973 verified
+deliveries. Each producer made 100,000 warm-up attempts. Strategy order
+alternated each repetition. Latency workloads used one million measured
+attempts per strategy per single-producer run and 100,000 per producer for the
+other configurations. The capacity sweep and separate throughput workloads
+used 100,000 attempts per producer. Producer starts used a barrier.
+Controlled workloads flushed every 256 attempts per producer between bursts,
+outside individual call timing.
+
+The guest ran Ubuntu 24.04.5 LTS and WSL2 kernel 6.18.58.1 on an Intel Core
+i7-5600U with two guest-visible cores and four logical CPUs. Both strategies
+used verified producer pinning on CPUs 0, 1, and 3. The asynchronous worker
+inherited CPU 2 and its affinity was verified. Four and eight producers
+oversubscribed the three assigned producer CPUs. The asynchronous variants
+also had five and nine logger threads on four guest CPUs. Guest affinity
+does not reserve host cores. Compilation used GCC 13.3, CMake 3.28.3,
+Google Benchmark 1.9.1, glibc 2.39, C++17, and
+`-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`. Measurements used Release
+without sanitizers.
+
+Both strategies wrote real temporary files on ext4 using default buffering.
+The synchronous reference owns a `FILE` and uses one mutex around a fixed
+`fprintf` operation. The asynchronous worker invokes a general-purpose
+deferred formatter and writes to an ofstream. The default libstdc++ buffer
+size was 8,192 bytes, while a separate stdio probe observed 4,096 bytes.
+Formatter and buffering differences are part of this comparison.
+
+Latency brackets each submission wrapper with Timer reads and records the
+sample after the call interval. Asynchronous acceptance is successful
+queueing. Synchronous success means the formatted record reached its buffered
+stream. Submission throughput ends when the last producer finishes its loop.
+The dedicated throughput workload omits per-call timing and histogram
+insertion. Shutdown measures stop after the producer futures complete.
+Delivery throughput runs from the measured barrier release to successful
+stop, including the producer join and final drain, flush, and close.
+Afterward, the incremental parser checked exact count, routing, payload,
+per-producer order, and accepted sequence membership, including rejection
+exclusion. Exact full-drop accounting was verified and temporary output
+files were removed. Output validation was outside timing.
+
+[Throughput CSV](benchmarks/logger_throughput.csv),
+[latency CSV](benchmarks/logger_latency.csv),
+[run metadata and summaries](benchmarks/logger_runs.json),
+[timer evidence](benchmarks/logger_timer.txt), and
+[report verifier](benchmarks/logger_report.py) preserve the completed run.
+The measurement files are byte-identical to the fresh originals.
+`python3 lowlat/docs/benchmarks/logger_report.py` validates the exact workload
+inventory and sample counts, recomputes rates, medians, and ratios from the
+CSVs, and compares the regenerated structure with the archived JSON without
+rewriting it. The archive contains all 750 latency rows with individual and
+aggregate attempted, accepted, and full distributions, including minima,
+means, percentiles and maxima, plus summary statistics for each producer.
+An empty distribution has no latency summary.
+
+### Controlled successful-call latency
+
+The one-producer latency workload delivered one million records per strategy
+per repetition with zero drops. Values are medians of five per-run
+statistics, not pooled percentiles. The ratio divides synchronous latency
+by the corresponding asynchronous latency.
+
+| Metric | Async ns | Sync ns | Sync / async |
+|---|---:|---:|---:|
+| Mean | 108.99 | 384.92 | 3.53× |
+| p50 | 92 | 274 | 2.98× |
+| p90 | 183 | 458 | 2.50× |
+| p99 | 274 | 1,552 | 5.66× |
+| p99.9 | 732 | 13,440 | 18.36× |
+
+### Complete aggregate latency summaries
+
+All latency columns are in nanoseconds. Samples, minima, means, percentiles,
+and maxima are medians of the individual run statistics. Full-rejection
+samples are listed separately from successful calls.
+
+| Workload | Strategy | Producers | Capacity | Distribution | Samples | Min | Mean | p50 | p90 | p99 | p99.9 | Max |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| capacity | async | 1 | 16 | accepted | 11,140 | 0 | 168.08 | 183 | 184 | 200 | 2,096 | 100,284 |
+| capacity | async | 1 | 16 | attempted | 100,000 | 0 | 85.91 | 92 | 92 | 184 | 274 | 108,808 |
+| capacity | async | 1 | 16 | full | 88,860 | 0 | 74.97 | 92 | 92 | 100 | 274 | 38,600 |
+| capacity | async | 1 | 128 | accepted | 16,936 | 0 | 186.49 | 183 | 184 | 274 | 2,096 | 113,500 |
+| capacity | async | 1 | 128 | attempted | 100,000 | 0 | 89.19 | 92 | 100 | 189 | 284 | 147,859 |
+| capacity | async | 1 | 128 | full | 83,064 | 0 | 74.56 | 92 | 92 | 183 | 200 | 47,800 |
+| capacity | async | 1 | 1024 | accepted | 12,630 | 0 | 160.87 | 95 | 184 | 189 | 2,016 | 55,825 |
+| capacity | async | 1 | 1024 | attempted | 100,000 | 0 | 92.85 | 92 | 95 | 184 | 274 | 55,825 |
+| capacity | async | 1 | 1024 | full | 87,370 | 0 | 81.44 | 92 | 92 | 92 | 189 | 38,500 |
+| capacity | async | 1 | 4096 | accepted | 19,805 | 0 | 169.35 | 183 | 184 | 184 | 458 | 329,817 |
+| capacity | async | 1 | 4096 | attempted | 100,000 | 0 | 98.06 | 92 | 183 | 184 | 300 | 939,100 |
+| capacity | async | 1 | 4096 | full | 80,195 | 0 | 84.05 | 92 | 92 | 183 | 274 | 62,975 |
+| controlled_latency | async | 1 | 1024 | accepted | 1,000,000 | 0 | 108.99 | 92 | 183 | 274 | 732 | 142,908 |
+| controlled_latency | async | 1 | 1024 | attempted | 1,000,000 | 0 | 108.99 | 92 | 183 | 274 | 732 | 142,908 |
+| controlled_latency | sync | 1 | 0 | accepted | 1,000,000 | 183 | 384.92 | 274 | 458 | 1,552 | 13,440 | 1,019,700 |
+| controlled_latency | sync | 1 | 0 | attempted | 1,000,000 | 183 | 384.92 | 274 | 458 | 1,552 | 13,440 | 1,019,700 |
+| latency | async | 1 | 1024 | accepted | 146,358 | 0 | 167.83 | 183 | 184 | 274 | 2,368 | 348,058 |
+| latency | async | 1 | 1024 | attempted | 1,000,000 | 0 | 90.14 | 92 | 92 | 184 | 282 | 376,292 |
+| latency | async | 1 | 1024 | full | 853,642 | 0 | 78.15 | 92 | 92 | 95 | 274 | 376,292 |
+| latency | async | 2 | 1024 | accepted | 21,223 | 0 | 260.49 | 184 | 274 | 376 | 2,192 | 352,916 |
+| latency | async | 2 | 1024 | attempted | 200,000 | 0 | 148.96 | 100 | 184 | 284 | 400 | 425,792 |
+| latency | async | 2 | 1024 | full | 178,777 | 0 | 140.14 | 95 | 184 | 274 | 378 | 109,725 |
+| latency | async | 4 | 1024 | accepted | 36,397 | 0 | 886.67 | 183 | 274 | 366 | 2,016 | 4,287,900 |
+| latency | async | 4 | 1024 | attempted | 400,000 | 0 | 232.45 | 95 | 274 | 366 | 458 | 4,287,900 |
+| latency | async | 4 | 1024 | full | 363,603 | 0 | 170.05 | 95 | 184 | 274 | 378 | 4,045,500 |
+| latency | async | 8 | 1024 | accepted | 62,592 | 0 | 2,807.53 | 183 | 274 | 366 | 3,104 | 13,017,307 |
+| latency | async | 8 | 1024 | attempted | 800,000 | 0 | 491.15 | 183 | 274 | 366 | 458 | 16,188,500 |
+| latency | async | 8 | 1024 | full | 737,408 | 0 | 261.20 | 183 | 274 | 366 | 458 | 12,706,650 |
+| latency | sync | 1 | 0 | accepted | 1,000,000 | 183 | 372.21 | 274 | 366 | 3,200 | 12,800 | 1,569,609 |
+| latency | sync | 1 | 0 | attempted | 1,000,000 | 183 | 372.21 | 274 | 366 | 3,200 | 12,800 | 1,569,609 |
+| latency | sync | 2 | 0 | accepted | 200,000 | 183 | 2,669.90 | 400 | 1,696 | 45,312 | 97,792 | 1,691,250 |
+| latency | sync | 2 | 0 | attempted | 200,000 | 183 | 2,669.90 | 400 | 1,696 | 45,312 | 97,792 | 1,691,250 |
+| latency | sync | 4 | 0 | accepted | 400,000 | 183 | 3,341.37 | 400 | 1,464 | 52,224 | 193,536 | 9,846,833 |
+| latency | sync | 4 | 0 | attempted | 400,000 | 183 | 3,341.37 | 400 | 1,464 | 52,224 | 193,536 | 9,846,833 |
+| latency | sync | 8 | 0 | accepted | 800,000 | 183 | 6,107.06 | 300 | 1,400 | 103,424 | 348,160 | 14,588,699 |
+| latency | sync | 8 | 0 | attempted | 800,000 | 183 | 6,107.06 | 300 | 1,400 | 103,424 | 348,160 | 14,588,699 |
+
+### Throughput, overload, and shutdown
+
+Rates are millions of attempts or records per second. Each column is a
+median of five per-run statistics. Rates on latency rows include the timing
+and histogram instrumentation. The separate throughput rows omit those
+per-call measurements. Capacity zero denotes the synchronous reference.
+
+| Workload | Strategy | Producers | Capacity | Attempted M/s | Accepted M/s | Delivered M/s | Full % | Shutdown ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| capacity | async | 1 | 16 | 8.188 | 0.769 | 0.756 | 88.86 | 0.189 |
+| capacity | async | 1 | 128 | 8.085 | 1.230 | 1.213 | 83.06 | 0.119 |
+| capacity | async | 1 | 1024 | 7.482 | 0.949 | 0.895 | 87.37 | 0.626 |
+| capacity | async | 1 | 4096 | 7.254 | 1.378 | 1.084 | 80.19 | 3.939 |
+| controlled_latency | async | 1 | 1024 | 0.577 | 0.577 | 0.577 | 0.00 | 0.211 |
+| controlled_latency | sync | 1 | 0 | 2.272 | 2.272 | 2.272 | 0.00 | 0.029 |
+| controlled_throughput | async | 1 | 1024 | 0.652 | 0.652 | 0.651 | 0.00 | 0.264 |
+| controlled_throughput | async | 4 | 1024 | 0.720 | 0.720 | 0.720 | 0.00 | 0.302 |
+| controlled_throughput | sync | 1 | 0 | 2.839 | 2.839 | 2.831 | 0.00 | 0.028 |
+| controlled_throughput | sync | 4 | 0 | 1.154 | 1.154 | 1.154 | 0.00 | 0.015 |
+| latency | async | 1 | 1024 | 7.828 | 0.998 | 0.993 | 85.36 | 0.627 |
+| latency | async | 2 | 1024 | 9.453 | 0.928 | 0.890 | 89.39 | 0.813 |
+| latency | async | 4 | 1024 | 9.663 | 0.887 | 0.874 | 90.90 | 0.969 |
+| latency | async | 8 | 1024 | 10.134 | 0.868 | 0.852 | 92.18 | 1.497 |
+| latency | sync | 1 | 0 | 2.431 | 2.431 | 2.430 | 0.00 | 0.034 |
+| latency | sync | 2 | 0 | 0.727 | 0.727 | 0.726 | 0.00 | 0.017 |
+| latency | sync | 4 | 0 | 0.891 | 0.891 | 0.891 | 0.00 | 0.015 |
+| latency | sync | 8 | 0 | 1.120 | 1.120 | 1.119 | 0.00 | 0.014 |
+| throughput | async | 1 | 1024 | 15.367 | 0.984 | 0.875 | 92.03 | 0.718 |
+| throughput | async | 2 | 1024 | 14.569 | 1.030 | 0.927 | 93.97 | 1.203 |
+| throughput | async | 4 | 1024 | 15.942 | 0.693 | 0.626 | 95.26 | 2.406 |
+| throughput | async | 8 | 1024 | 15.952 | 0.916 | 0.818 | 94.13 | 3.142 |
+| throughput | sync | 1 | 0 | 2.716 | 2.716 | 2.708 | 0.00 | 0.027 |
+| throughput | sync | 2 | 0 | 0.755 | 0.755 | 0.755 | 0.00 | 0.018 |
+| throughput | sync | 4 | 0 | 1.025 | 1.025 | 1.025 | 0.00 | 0.013 |
+| throughput | sync | 8 | 0 | 1.353 | 1.353 | 1.353 | 0.00 | 0.015 |
+
+The controlled single-producer latency workload delivered 0.577 M/s for async
+and 2.272 M/s for sync. The separate controlled throughput workload delivered
+0.651 M/s and 2.831 M/s respectively. Both had zero drops. Unrestricted
+asynchronous throughput dropped about 92–95% of attempts. The synchronous
+logger delivered more records per second in most configurations. The
+two-producer unrestricted throughput exception delivered 0.927 M/s for
+async versus 0.755 M/s for sync, with a 93.97% async full-drop rate. High
+attempt rates therefore describe responsiveness to submissions, including
+fast rejection. They cannot establish delivery capacity.
+
+Lower successful producer-call latency was the main observed benefit.
+Deferring formatting transfers work to the worker, whose service capacity
+still limits sustainable delivery. Drop-newest protects the producer's
+responsiveness at the cost of losing log attempts. The shared admission CAS
+and RMWs may contribute to scaling limits. Their cost was not independently
+isolated from oversubscription, WSL2 scheduling, and formatter and stream
+costs. Bigger queues absorb bursts at the cost of memory and can increase
+residence time and final draining. In this sweep, capacity 4,096 had the
+highest median accepted rate and cost 360,704 bytes per producer. Capacity
+128 had the highest median delivered rate. Raising capacity alone does not
+raise sustained worker service capacity.
+
+Future experiments could separately profile formatter and sink costs, evaluate
+buffer sizing and batch formatting, and measure admission contention on
+distinct physical cores. Any change to the gate, polling, or queue retention
+would need the same shutdown and loss-accounting verification.
+
+### Timer limits
+
+The batched average was 24.17 ns per Timer call. One million consecutive
+differences contained 692,424 zeros. The smallest observed positive
+difference was 91 ns, and p50, p99, and p99.9 were 0, 92, and 274 ns.
+Zero denotes equal consecutive timestamps. The controlled asynchronous
+median of 92 ns is about one observed tick, so these samples cannot establish
+a typical latency below that tick. No estimated timer overhead was
+subtracted. Timestamp reads and histogram instrumentation can perturb short
+calls. The aspirational tens-of-nanoseconds goal remains unverified.
+
+## Final verification and README Stage 5 checklist
+
+The latest successful local artifacts correspond to benchmark source commit
+`7f61577`. This documentation and evidence update changes no implementation or
+benchmark source. Release passed 205/205, Debug ASan+UBSan passed 211/211 with
+leak detection, and local Debug Clang 18 TSan passed 192/192. There were zero
+unexpected skips and no sanitizer reports. All six Debug pool death tests
+ran in both Debug configurations. Exactly 19 allocation-counting cases were
+excluded from Clang TSan, with logger, SPSC and mutex concurrency cases
+retained. The sanitizer builds used benchmarks disabled, while the Release
+benchmark build produced `bench_timer`, `bench_spsc`, `bench_pool`, and
+`bench_logger`. Strict C++17 compiler flags were verified. CI expects 192
+Clang TSan cases and 211 GCC TSan cases. GitHub's API reported that
+[ThreadSanitizer run 49500070968](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49500070968)
+completed successfully on `main` at `7f61577c55bad9b1d9ef0b6163f3f78669043d8f`.
+This hosted result applies to the benchmark commit.
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Asynchronous logger implementation | PASS | Producer captures fixed data and queues it for a background worker. |
+| Fixed-size log entries | PASS | An 88-byte entry with four inline argument slots. |
+| Per-thread SPSC queues and FIFO | PASS | One queue per producer and exact sequence verification. |
+| Producer registration and registry | PASS | Explicit and automatic registration, stable ownership, reusable TLS lookup. |
+| Background formatting | PASS | Deferred formatting and format grammar tests. |
+| Background file output | PASS | Buffered real-file records verified after stop. |
+| Queue overflow policy | PASS | Drop newest with deterministic full-queue tests. |
+| Accurate drop accounting | PASS | Exact counts under controlled and sustained overload. |
+| Flush and clean shutdown | PASS | Boundary, failure, drain, explicit stop, and destructor tests. |
+| Multiple concurrent producers | PASS | Eight producers and one million accepted records. |
+| Logging macros | PASS | All four levels and zero through four arguments verified. |
+| TSan verification | PASS | 192 local Debug Clang TSan cases passed, with the scoped allocation exclusion. |
+| Allocation-free established submission | PASS | Zero observed replacement-operator requests in tested Release and ASan+UBSan workloads. |
+| Hot-path latency using LowLat histogram | PASS | Timed calls recorded in LatencyHistogram, with accepted and rejected paths separate. |
+| Mutex + fprintf comparison | PASS | Validated reference, matched workloads, five repetitions per configuration. |
+| README completion criterion | PASS | Hot-path latency measured and compared. |
+| Aspirational tens-of-nanoseconds target | BLOCKED | The best controlled median is about one observed clock tick, leaving sub-tick typical latency unresolved. |
