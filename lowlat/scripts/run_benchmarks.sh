@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: run_benchmarks.sh [options] [all|timer|spsc|spsc_stage62|pool|logger]
+Usage: run_benchmarks.sh [options] [all|timer|timer_stage63|spsc|spsc_stage62|pool|logger]
 
   --build-dir DIR    CMake build directory (default: <repo>/build-benchmarks)
   --results-dir DIR  Parent for unique fresh runs (default: <repo>/benchmark-runs)
@@ -15,6 +15,7 @@ Usage: run_benchmarks.sh [options] [all|timer|spsc|spsc_stage62|pool|logger]
 Relative directory arguments are resolved from your current directory.
 spsc preserves the legacy one-way workload; spsc_stage62 runs five
 throughput and ping-pong strategies and validates the new evidence.
+timer_stage63 measures steady_clock against TSC reads and brackets.
 
 Existing affinity variables LOWLAT_PIN, LOWLAT_PRODUCER_CPU,
 LOWLAT_CONSUMER_CPU and LOWLAT_POOL_CPU are inherited.
@@ -43,7 +44,7 @@ while (($#)); do
             shift 2 ;;
         --build-only) build_only=1; shift ;;
         -h|--help) usage; exit 0 ;;
-        all|timer|spsc|spsc_stage62|pool|logger)
+        all|timer|timer_stage63|spsc|spsc_stage62|pool|logger)
             [[ -z $selection ]] || die 'select only one benchmark or all'
             selection=$1; shift ;;
         *) die "unknown argument: $1" ;;
@@ -224,6 +225,11 @@ if (( ! build_only )); then
         esac
         run_step "$name" "${launch[@]}" timeout --kill-after=15s "${seconds}s" "$build_dir/benchmarks/bench_$name" "${args[@]}"
     done
+    if [[ $selection == timer_stage63 ]]; then
+        run_step timer_disassembly objdump -Cd --no-show-raw-insn "$build_dir/benchmarks/bench_timer_stage63"
+        mv -- timer_disassembly.stdout.log timer_stage63_disassembly.txt
+        run_step timer_report python3 "$root/lowlat/scripts/timer_stage63_report.py" "$run_dir"
+    fi
     if [[ $selection == spsc_stage62 ]]; then
         run_step spsc_report python3 "$root/lowlat/scripts/spsc_stage62_report.py" "$run_dir"
     fi

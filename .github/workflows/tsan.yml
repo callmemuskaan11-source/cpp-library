@@ -90,7 +90,7 @@ jobs:
           import xml.etree.ElementTree as ET
 
           clang = os.environ["CXX"] == "clang++-18"
-          expected_count = 196 if clang else 215
+          expected_count = 201 if clang else 220
           tests = json.loads(Path("tsan-logs/discovered-tests.json").read_text())["tests"]
           if len(tests) != expected_count:
               raise SystemExit(f"Expected {expected_count} registered tests, found {len(tests)}")
@@ -111,6 +111,7 @@ jobs:
           }
           required = {f"MutexRingBufferStressTest.{case}" for case in transfers}
           required.add("MutexStdQueueStressTest.TransfersOneMillionOrderedElements")
+          required.add("TscClockTest.ChecksPinnedReadingsWhenAvailable")
           required.update({
               "SpscStressTest.ModelsUnsignedRolloverWithEightBitCounters",
               "SpscStressTest.ModelsCachedBoundariesAcrossEightBitRollover",

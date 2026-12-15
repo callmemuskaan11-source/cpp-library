@@ -22,3 +22,6 @@ target_link_libraries(bench_pool PRIVATE lowlat benchmark::benchmark)
 
 add_executable(bench_logger bench_logger.cpp)
 target_link_libraries(bench_logger PRIVATE lowlat benchmark::benchmark Threads::Threads)
+
+add_executable(bench_timer_stage63 bench_timer_stage63.cpp)
+target_link_libraries(bench_timer_stage63 PRIVATE lowlat Threads::Threads)

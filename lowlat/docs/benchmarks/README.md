@@ -20,6 +20,7 @@ Run these commands from the repository root.
 lowlat/scripts/run_benchmarks.sh --help
 lowlat/scripts/run_benchmarks.sh --build-only --jobs 3 all
 lowlat/scripts/run_benchmarks.sh --results-dir "$PWD/fresh results" --timeout 15 timer
+lowlat/scripts/run_benchmarks.sh --timeout 120 timer_stage63
 lowlat/scripts/run_benchmarks.sh --timeout 600 spsc
 lowlat/scripts/run_benchmarks.sh --timeout 600 spsc_stage62
 lowlat/scripts/run_benchmarks.sh --timeout 180 pool
@@ -106,6 +107,46 @@ Use a separate Debug build with Clang 18 and `LOWLAT_SANITIZE=thread` for
 the TSan smoke check. Set `TSAN_OPTIONS=halt_on_error=1:exitcode=66` and
 `LOWLAT_SPSC_MODE=smoke` when running it. Both workloads preserve one
 producer and one consumer for each direction of the exchange.
+
+### Stage 6.3 timer comparison
+
+`timer_stage63` is opt-in; `timer` and `all` keep their original workload
+and interface. The experimental benchmark pins and verifies one eligible
+Linux CPU, then checks CPUID and Linux user-mode TSC permission. Its
+ordered sequences require Intel LFENCE semantics. An unsupported run
+writes capability metadata and returns 77. Supported raw-tick runs retain
+their data even when calibration is unstable. Check `calibration_status`
+in `timer_stage63_environment.txt` and `calibrated_conversion_available`
+in the JSON before interpreting any converted duration.
+
+The runner archives native CSVs, a little-endian 64-bit sample stream,
+an index giving offsets in samples, and an optimized disassembly.
+`timer_stage63_overhead.csv` is steady-reference batch timing.
+`timer_stage63_gaps.csv` describes gaps or empty measured intervals in
+the method's native units. The pre/post calibration CSVs record empirical
+rate samples and reference endpoint widths. Controlled intervals retain
+the requested duration, actual reference interval, and corresponding
+ticks. Neither a requested sleep nor a reference interval is a core
+cycle count. The report verifier reads every sample, reconstructs
+the histogram statistics, checks the batch and calibration arithmetic,
+and writes `timer_stage63_runs.json`. Results validated against a
+frequency meeting the pre/post spread limit would also include estimates
+in nanoseconds. An unstable rate keeps those fields out of the report.
+
+```bash
+lowlat/scripts/run_benchmarks.sh --build-dir /tmp/lowlat-57-release \
+  --results-dir /tmp/lowlat-stage63 --jobs 3 --timeout 120 timer_stage63
+run=/tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd
+python3 lowlat/scripts/timer_stage63_report.py "$run" --verify
+(cd "$run" && sha256sum --check SHA256SUMS)
+```
+
+For a new execution, use the fresh directory printed by the runner. The
+full six-method run writes approximately 240 MB of raw samples. The raw
+RDTSC loop is a counter-read diagnostic with a compiler barrier only.
+The ordered reads and empty brackets are separate workloads. The
+benchmark neither changes the production Timer nor assumes that guest
+affinity or CPUID flags establish a stable TSC rate.
 
 ## Affinity and measurement conditions
 

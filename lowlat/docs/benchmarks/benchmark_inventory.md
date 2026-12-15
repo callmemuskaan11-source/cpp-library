@@ -15,7 +15,7 @@ documents the unified wrapper and native commands.
 | SPSC round-trip latency for V1, V2, V3 and the requested baseline | COMPLETE | Stage 6.2 times one initiating-thread request/response exchange through two queues. Historical Stage 3 latency is one-way. |
 | MemoryPool versus new/delete versus std::allocator | COMPLETE | Matched payloads, immediate and batched workloads, amortized throughput costs and separate latency distributions. |
 | Logger hot-path latency versus synchronous logger | COMPLETE | Real-file comparison against mutex + fprintf, including accepted and full-rejection distributions and separate delivery throughput. |
-| steady_clock versus rdtsc overhead | PARTIALLY COMPLETE | Batched steady-clock and consecutive-read measurements exist. The RDTSC side and direct comparison are missing. |
+| steady_clock versus rdtsc overhead | COMPLETE | Stage 6.3 measured batched overhead against the same steady-clock reference. Tick-to-nanosecond gap and bracket conversion is **BLOCKED** on this guest by pre/post calibration drift. |
 | Release optimization | COMPLETE | The archived build flags are documented, and the runner checks the fresh compile and link commands. |
 | Thread pinning | COMPLETE | Historical measurements used verified benchmark-specific affinities for SPSC, pool and logger, and an explicit CPU mask for the Stage 1 timer run. The timer executable itself inherits its mask. |
 | Disable turbo and frequency scaling if possible | BLOCKED | WSL2 guest controls available to this run do not establish or control host turbo and governor settings. The runner observes visible settings without changing them. |
@@ -169,10 +169,122 @@ expects 196 Clang and 215 GCC cases and requires the new FIFO stress case.
 Both verifier branches were checked, using the ASan+UBSan inventory as
 the GCC branch fixture. Hosted CI for the update remains pending.
 
+## Stage 6.3 steady_clock versus TSC
+
+The opt-in `timer_stage63` runner selection builds `bench_timer_stage63`.
+The original `timer` selection retains its existing executable and workload.
+See the [reproduction guide](README.md#stage-63-timer-comparison) for argv and
+artifact details.
+
+The measured guest was Ubuntu 24.04.5 LTS under Microsoft WSL2 kernel
+6.18.58.1 on an Intel Core i7-5600U, with two guest cores and four logical CPUs.
+The benchmark restricted and verified its affinity to logical CPU 0. CPUID reported RDTSC, RDTSCP, SSE2 and a hypervisor, but no invariant
+TSC bit or usable frequency values from leaves 0x15 or 0x16. Linux exposed
+`tsc`, `rdtscp`, `constant_tsc` and `tsc_known_freq`; it did not expose
+`nonstop_tsc` in the captured flags. These Linux labels are distinct from
+architectural CPUID bits. Linux `PR_GET_TSC` allowed user reads, and the
+observed RDTSCP auxiliary value was 0 on CPU 0. Linux programs TSC_AUX with
+CPU identity information, potentially including a node field. The benchmark
+checks equality with the initial reading and verifies the actual CPU
+separately; it does not interpret AUX as a universal CPU number. Guest
+affinity does not reserve a physical core on the host. The guest clocksource
+observed during investigation was `hyperv_clocksource_tsc_page`.
+
+Plain RDTSC reads a virtualized timestamp counter without serializing the
+pipeline. An asm memory clobber limits compiler motion; hardware still may
+execute independent instructions around the raw read. On Intel the ordered
+read and bracket start use LFENCE/RDTSC/LFENCE, which orders prior instruction
+execution and loads at the read and keeps later execution behind it. RDTSCP
+waits for preceding instructions and loads before reading ticks and AUX;
+the benchmark adds a following LFENCE to hold later execution. Neither
+sequence claims global visibility of earlier stores. The helper uses these
+Intel semantics only after capability and Linux permission checks. Builds
+on other architectures or unsupported configurations avoid executing the
+instructions. Disassembly confirmed the raw read, both fenced sequences,
+and the start/end instruction pairing in the benchmark loops without
+additional allocation or locking on the timestamp path.
+
+The benchmark warmed every selected operation with 100,000 iterations. It
+used 20 batches of one million calls with rotating execution order. All
+batches used steady_clock outside the measured loop and shared an
+anti-elimination compiler barrier. The bracket rows describe one complete
+start/end pair per operation. Each gap or bracket distribution has five runs
+of one million samples. Collection stores raw gaps into a preallocated
+vector, then computes histogram statistics outside the collection loop.
+Consequently consecutive gaps include timestamp fences where applicable,
+between-read loop work and the sample store. Exact counts, means, extrema,
+zeros and smallest positive gaps accompany LowLat histogram percentiles.
+
+| Method | Batch min / median / mean / max ns/op | Median M ops/s | Gap units | Median p50 / p90 / p99 / p99.9 | Zeros / smallest positive |
+|---|---:|---:|---|---:|---:|
+| steady_clock | 20.305 / 20.858 / 23.321 / 52.686 | 47.944 | ns | 0 / 93 / 93 / 93 | 777,224 / 92 |
+| Raw RDTSC | 7.181 / 7.413 / 7.690 / 10.114 | 134.905 | ticks | 20 / 21 / 32 / 246 | 0 / 18 |
+| Ordered RDTSC | 13.351 / 13.801 / 14.183 / 17.564 | 72.460 | ticks | 40 / 50 / 55 / 288 | 0 / 33 |
+| Ordered RDTSCP | 16.625 / 17.074 / 17.229 / 18.211 | 58.570 | ticks | 46 / 53 / 59 / 290 | 0 / 39 |
+| Empty steady_clock bracket | 40.238 / 42.076 / 43.495 / 56.911 | 23.766 | ns | 0 / 93 / 93 / 93 | 780,004 / 92 |
+| Empty ordered TSC bracket | 31.488 / 32.272 / 32.700 / 37.414 | 30.987 | ticks | 46 / 49 / 56 / 62 | 0 / 36 |
+
+The table uses medians of per-run gap statistics. The median steady-bracket batch cost was 1.30× the TSC-bracket cost. This measures the cost of executing the full bracket
+pair in the loop, while the histogram measures the interval between its
+timestamp values. Raw RDTSC has fewer instructions and fewer ordering
+constraints than the fenced variants. The smaller raw batch cost therefore
+cannot be used as the cost of an ordered microbenchmark. The TSC observed
+nonzero native increments while most consecutive steady_clock reads tied.
+The effective resolution in common nanosecond units was not established.
+A zero gap means equal readings and no timer overhead has been subtracted.
+
+Calibration used five 120 ms requested intervals before measurement and
+five afterward. Each TSC timestamp was bracketed by steady-clock calls;
+the reference endpoint is their midpoint, and both endpoint widths and
+actual reference intervals are preserved. The run rejects nonpositive
+intervals and wide endpoints. This produces an empirical rate relative to
+the guest reference, not a core execution-cycle count or an independent
+physical clock. The pre-run frequencies were approximately 2.740180065,
+2.740179069, 2.740178640, 2.740180625, and 2.740181082 GHz. The post-run
+frequencies were approximately 2.802851891, 2.802854301, 2.802854117,
+2.802852606, and 2.802855076 GHz. Each block was tightly grouped, yet their
+combined spread was 2.287311%, above the 0.5% criterion. Two earlier attempts
+were preserved separately. The first failed pre-calibration at a roughly
+2.94% spread, and the next failed the pre/post comparison at 0.617330%.
+
+No single frequency was accepted for converting the completed run's
+distributions. The summary retains raw ticks and independent steady-clock
+batch costs. Controlled intervals also retain observed steady durations
+and corresponding tick differences. The three 100-microsecond requests
+actually measured 295–384 microseconds, and the three 100-millisecond
+requests measured roughly 100.22–100.28 milliseconds. Two of the latter
+had about 274.7 million ticks and the third about 280.8 million. Conversion,
+absolute error and relative error are withheld. Sleep requests are not
+ground truth. With stable calibration the verifier rounds each sample to
+the nearest integer nanosecond, ties upward, and derives a new histogram
+from those rounded values. Clock-source and scheduler effects inside the
+VM were not isolated. The production steady_clock implementation continues
+to provide the portable time API. This work supplies no new logger
+latency measurement.
+
+Fresh evidence is at
+`/tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd`. It includes raw
+little-endian uint64 samples and their index, CSVs for all calibration,
+overhead, gap and controlled-interval results, a JSON report regenerated
+from raw samples, compiler and environment metadata, disassembly, logs
+and hashes. The runner completed the raw-tick and steady-reference
+workload. Calibrated conversion is recorded separately as unavailable.
+The two earlier failed runs remain in adjacent directories and are outside
+the Release table. All historical and Stage 6.2 checksums were preserved.
+
+Stage 6.3 adds five TSC helper tests. Fresh regression results were Release
+214/214, Debug ASan+UBSan 220/220 with leak detection, and local Debug
+Clang 18 TSan 201/201, with zero unexpected skips or sanitizer reports.
+Both sanitizer builds had benchmarks disabled. All four existing
+benchmark executables and the new Stage 6.3 target built. The CI verifier
+expects 201 Clang and 220 GCC tests and requires the pinned-read test.
+Both verifier branches accepted the expected inventory and rejected
+missing and skipped cases. The GCC branch was exercised with the
+ASan+UBSan inventory as a fixture. Hosted CI for the update remains
+pending.
+
 ## Deferred work
 
-- **6.3 — Clock comparison.** Add steady_clock versus RDTSC, defining
-  serialization, migration handling and the cycles-to-time methodology.
 - **6.4 — Consolidated analysis.** Compare like-for-like measured workloads
   across the completed suite and document benefits, regressions and limits.
 - **6.5 — Final verification and documentation.** Verify the added
