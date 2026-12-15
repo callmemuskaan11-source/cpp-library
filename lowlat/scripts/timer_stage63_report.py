@@ -4,6 +4,7 @@
 import argparse
 from array import array
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 import csv
 from fractions import Fraction
 import json
@@ -44,7 +45,7 @@ def distribution(counts):
                 max=last, zeros=counts.get(0, 0), min_positive=min((k for k in counts if k), default=0))
 
 
-def report(directory):
+def report(directory, raw_path=None, *, summary_only=False):
     def rows(suffix):
         with (directory / f"timer_stage63_{suffix}.csv").open(newline="") as stream:
             return list(csv.DictReader(stream))
@@ -114,37 +115,61 @@ def report(directory):
     require(len(keyed) == len(gaps), "Repeated summary records")
     require([(r["method"], int(r["repetition"])) for r in index] == rotation(methods, 5),
             "Unexpected sample inventory or repetition order")
+    require(not (summary_only and stable), "Calibrated summaries require full raw verification")
     groups = defaultdict(list)
-    with (directory / "timer_stage63_raw.u64").open("rb") as stream:
+    source = raw_path if raw_path is not None else directory / "timer_stage63_raw.u64"
+    with (nullcontext() if summary_only else source.open("rb")) as stream:
         for position, row in enumerate(index):
             method, run, unit = row["method"], int(row["repetition"]), row["unit"]
             is_ticks = not method.startswith("steady")
             require(unit == ("ticks" if is_ticks else "ns"), "Unexpected raw sample units")
             require(int(row["first_sample"]) == position * 1_000_000 and int(row["samples"]) == 1_000_000,
                     "Raw index mismatch")
-            values = array("Q")
-            values.fromfile(stream, 1_000_000)
-            if sys.byteorder != "little":
-                values.byteswap()
-            raw_counts = Counter(values)
-            require(max(raw_counts) < 2**63, "Invalid raw sample")
-            expected = distribution(raw_counts)
             saved = keyed.pop((method, run, unit))
             require(saved["kind"] == ("bracket" if method.endswith("_bracket") else "consecutive"),
                     "Invalid sample kind")
-            for key, value in expected.items():
-                if key == "mean":
-                    close(saved[key], value)
-                else:
-                    require(int(saved[key]) == value, f"Gap mismatch for {method}/{run}/{unit}/{key}")
+            fields = ("samples", "min", "mean", "p50", "p90", "p99", "p999", "max",
+                      "zeros", "min_positive")
+            observed = {key: float(saved[key]) if key == "mean" else int(saved[key])
+                        for key in fields}
+            if summary_only:
+                expected = observed
+                bounds = [observed[key] for key in ("min", "p50", "p90", "p99", "p999", "max")]
+                zeros = observed["zeros"]
+                positive = observed["min_positive"]
+                require(observed["samples"] == 1_000_000
+                        and 0 <= bounds[0] <= bounds[-1] < 2**63
+                        and bounds == sorted(bounds)
+                        and bounds[0] <= observed["mean"] <= bounds[-1]
+                        and 0 <= zeros <= observed["samples"]
+                        and (bounds[0] == 0) == (zeros > 0)
+                        and (0 < positive <= bounds[-1] if zeros < observed["samples"]
+                             else positive == bounds[-1] == 0)
+                        and (zeros != 0 or positive == bounds[0]),
+                        f"Invalid summary statistics for {method}/{run}/{unit}")
+            else:
+                values = array("Q")
+                values.fromfile(stream, 1_000_000)
+                if sys.byteorder != "little":
+                    values.byteswap()
+                raw_counts = Counter(values)
+                require(max(raw_counts) < 2**63, "Invalid raw sample")
+                expected = distribution(raw_counts)
+                for key, value in expected.items():
+                    if key == "mean":
+                        close(observed[key], value)
+                    else:
+                        require(observed[key] == value, f"Gap mismatch for {method}/{run}/{unit}/{key}")
             groups[method, unit].append(expected)
             if is_ticks and stable:
                 counts = Counter()
                 for ticks, count in raw_counts.items():
                     counts[converted(ticks)] += count
                 groups[method, "calibrated_ns"].append(distribution(counts))
-        require(not stream.read(1) and not keyed, "Extra raw or derived samples")
+        require((summary_only or not stream.read(1)) and not keyed, "Extra raw or derived samples")
 
+    print("SUMMARY ONLY: raw samples were not verified." if summary_only
+          else "FULL: raw samples were verified.")
     print("Calibration Hz:", *(f"{float(h):.3f}" for h in frequencies))
     print(f"Min / median / max Hz: {float(min(frequencies)):.3f} / {float(nominal):.3f} / "
           f"{float(max(frequencies)):.3f}; spread {float(variation):.6f}%")
@@ -177,8 +202,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--verify", action="store_true")
+    raw_mode = parser.add_mutually_exclusive_group()
+    raw_mode.add_argument("--summary-only", action="store_true",
+                          help="verify saved non-calibrated summaries without raw samples")
+    raw_mode.add_argument("--raw", type=Path, help="read the restored raw sample file at this path")
     args = parser.parse_args()
-    results = report(args.directory)
+    if args.summary_only and not args.verify:
+        parser.error("--summary-only requires --verify")
+    try:
+        results = report(args.directory, args.raw, summary_only=args.summary_only)
+    except (OSError, ValueError, KeyError, EOFError) as error:
+        parser.exit(1, f"timer_stage63_report: {error}\n")
     path = args.directory / "timer_stage63_runs.json"
     if args.verify:
         require(results == json.loads(path.read_text()), "Saved summary differs from raw measurements")

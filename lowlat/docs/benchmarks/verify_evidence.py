@@ -1,5 +1,6 @@
 """Verify the frozen Stage 3–5 evidence and regenerate its summaries."""
 
+import argparse
 import csv
 import hashlib
 import json
@@ -90,7 +91,30 @@ def verify_pool_timer():
     assert "Consecutive timestamp differences (1000000 samples)" in log
 
 
-if __name__ == "__main__":
+def main():
+    global ARCHIVE
+    parser = argparse.ArgumentParser(description="Verify archived LowLat benchmark evidence.")
+    parser.add_argument("--archive", type=Path, default=ARCHIVE, help="archive root")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--historical-only", action="store_true", help="verify only Stages 3–5")
+    mode.add_argument("--full", action="store_true", help="also verify all restored Stage 6.3 raw samples")
+    parser.add_argument("--raw", type=Path, help="restored raw sample path (requires --full)")
+    args = parser.parse_args()
+    if args.raw and not args.full:
+        parser.error("--raw requires --full")
+    if not args.historical_only:
+        summary = ARCHIVE.parents[1] / "scripts" / "benchmark_summary.py"
+        command = [sys.executable, str(summary), "--archive", str(args.archive), "--verify-only"]
+        if args.full:
+            command.append("--full")
+        if args.raw:
+            command.extend(("--raw", str(args.raw)))
+        return subprocess.run(command).returncode
+
+    # The caller may select a byte-identical copy of the historical archive.
+    if (args.archive / "SHA256SUMS").read_bytes() != (ARCHIVE / "SHA256SUMS").read_bytes():
+        parser.exit(1, "Historical manifest differs from the checked-in inventory\n")
+    ARCHIVE = args.archive
     verify_hashes()
     verify_spsc()
     verify_pool_timer()
@@ -101,3 +125,7 @@ if __name__ == "__main__":
             assert (Path(temporary) / name).read_bytes() == (ARCHIVE / name).read_bytes(), name
     subprocess.run([sys.executable, str(ARCHIVE / "logger_report.py")], check=True)
     print("Verified 13 hashes and matched all available summaries to the archived raw evidence.")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+kind=fresh
+selection=spsc_stage62
+build_only=0
+result=complete
+stage=done
+exit_code=0

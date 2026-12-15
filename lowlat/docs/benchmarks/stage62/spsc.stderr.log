@@ -1,0 +1,37 @@
+2026-12-15T09:07:02+00:00
+Running /tmp/lowlat-57-release/benchmarks/bench_spsc
+Run on (4 X 2593.99 MHz CPU s)
+CPU Caches:
+  L1 Data 32 KiB (x2)
+  L1 Instruction 32 KiB (x2)
+  L2 Unified 256 KiB (x2)
+  L3 Unified 4096 KiB (x1)
+Load Average: 0.38, 0.23, 0.46
+MutexRing_align: 8
+MutexRing_bytes: 8248
+MutexStdQueue_align: 8
+MutexStdQueue_bytes: 120
+V1_align: 8
+V1_bytes: 8208
+V2_align: 64
+V2_bytes: 8320
+V3_align: 64
+V3_bytes: 8320
+affinity_policy: distinct cores according to guest topology
+capacity: 1024
+consumer_cpu: 2
+latency_elements_per_run: 1000000
+latency_payload_bytes: 16
+mutex_bytes: 40
+named_runs_per_queue_and_workload: 5
+producer_cpu: 0
+roundtrip_in_flight: 1
+roundtrip_payload_bytes: 8
+roundtrip_warmup: 100000
+roundtrips_per_run: 1000000
+stage62_repetitions: 5
+std_queue_container_bytes: 80
+suite: stage62
+throughput_elements_per_run: 10000000
+throughput_payload_bytes: 8
+warmup_elements_per_run: 100000

@@ -1667,3 +1667,74 @@ a production latency guarantee.
 The [benchmark inventory](benchmarks/benchmark_inventory.md) records the
 verified evidence, current workflow status, and the remaining Stage 6.5
 archival and closeout work.
+
+## Stage 6.5 closeout
+
+All mandatory Stage 6 README requirements passed. The
+[consolidated results](benchmarks/benchmark_summary.md) and analysis above
+explain the observed gains and trade-offs using actual measurements.
+Permanent repository evidence is in [Stage 6.2](benchmarks/stage62/) and
+[Stage 6.3](benchmarks/stage63/). The original Stage 3–5 archive and its
+13 hashes are unchanged. Current archive manifests and preserved source-run
+manifests serve different scopes. The latter continue to describe the
+original files byte for byte, including the externally stored raw stream.
+
+| README benchmark or method | Status | Verified evidence |
+|---|---|---|
+| SPSC throughput for V1, V2, V3, and mutex + std::queue | PASS | The mutex ring is a fifth strategy. Five repetitions per strategy account for 250 million transfers. |
+| SPSC round-trip latency | PASS | Five repetitions per strategy account for 25 million completed request/reply exchanges. Stage 3 one-way results retain their original label. |
+| Pool versus new/delete and std::allocator | PASS | The Stage 4 archive contains matched immediate and batched workloads, plus separate latency distributions. |
+| Logger producer latency versus synchronous mutex + fprintf | PASS | The Stage 5 archive distinguishes accepted and rejected calls, drop rate, and delivered throughput. |
+| steady_clock versus RDTSC overhead | PASS | Stage 6.3 verified 120 steady-reference overhead batches and 30 million native gap or bracket samples. |
+| Optimized Release measurements with affinity, warm-up and repetitions | PASS | Benchmark execution records include compiler and linker commands, no performance sanitizers, verified guest affinity where supported, and workload iteration counts. |
+| CPU, compiler and flags; medians and tail percentiles | PASS | Historical metadata is documented with the component evidence; fresh runs retain environment and build metadata. |
+| Consolidated results and explanation of why each optimization helped or did not | PASS | Regenerated tables match the reviewed results, including slower or less productive workloads. |
+
+SPSC V3 reached 220.061 M elements/s versus 5.021 M/s for mutex +
+std::queue, and 1,648 ns round-trip p99 versus 4,672 ns. Pool immediate
+create/destroy throughput was 122.056 versus 57.280 M pairs/s for
+new/delete. The async logger reduced controlled successful-call p99 from
+1,552 to 274 ns and p99.9 from 13,440 to 732 ns; delivered throughput in
+the separate controlled throughput workload was 0.651 versus 2.831 M
+records/s. The empty steady-clock and ordered TSC brackets measured
+42.076 and 32.272 ns/op in independently reference-timed batches.
+These differences describe their respective measurement boundaries.
+Moving work to another thread can reduce the caller's cost while
+increasing the work or backlog that determines delivery.
+
+Fresh tables can be regenerated without the large sample stream:
+
+```bash
+python3 lowlat/docs/benchmarks/verify_evidence.py
+python3 lowlat/scripts/benchmark_summary.py
+```
+
+The [archive verification guide](benchmarks/README.md#stage-6-archive-verification)
+includes the lossless extraction and original-manifest checks, full
+sample verification, and commands for reproducing each workload. Fresh
+measurements can differ with hardware, scheduling, virtualization and
+runtime conditions.
+
+The Stage 6.3 raw stream was restored byte for byte from the locally
+prepared gzip asset. Its original 240,000,000 bytes compressed to
+2,465,987 bytes. The original raw checksum, sample count and all
+derived raw distributions passed verification after extraction. The
+repository retains both the original digest and the gzip asset digest.
+The raw stream and gzip asset stay outside regular Git storage.
+**External upload remains PENDING.**
+
+Existing regression artifacts were revalidated on unchanged production,
+benchmark and test source. Release passed 214/214, ASan+UBSan passed
+220/220 with leak detection, and local Clang 18 TSan passed 201/201.
+Six Debug pool death tests and 19 intentional Clang allocation-test
+exclusions matched the inventories. GCC TSan expects 220 tests.
+Hosted TSan passed on [Stage 6.2 at cb27f6a](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49507120720)
+and [Stage 6.3 at a3965ce](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49512544468).
+Step 6.5 did not rerun performance or sanitizer suites.
+
+| Additional goal or environment control | Status |
+|---|---|
+| Calibrated TSC duration conversion | BLOCKED on the measured WSL2 guest. The 2.287% pre/post spread exceeded the 0.5% criterion. Raw gaps stay in ticks. |
+| Turbo and frequency-scaling control | Unavailable in the measured guest. Verified guest affinity does not reserve host cores. |
+| Aspirational tens-of-nanoseconds logger target | Unverified at the observed clock resolution. |
+| Publication of the external gzip asset | PENDING. Verified local restoration is complete. |

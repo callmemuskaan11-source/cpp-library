@@ -1,0 +1,9 @@
+cpu=0.0
+pinned_workers=1.0
+samples=1000000.0
+batched_average_ns=21.116405
+zero_samples=782700.0
+min_positive_ns=91.0
+p50_ns=0.0
+p99_ns=92.0
+p999_ns=92.0

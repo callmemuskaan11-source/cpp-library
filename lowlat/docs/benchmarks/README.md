@@ -276,3 +276,101 @@ PY
 
 Set `run` to the fresh run directory printed by the runner. For a fresh
 manifest, use `(cd "$run" && sha256sum --check SHA256SUMS)`.
+
+## Stage 6 archive verification
+
+The [Stage 6.2 archive](stage62/) retains all files from the successful
+source run, with its original checksum list named `SOURCE_SHA256SUMS`.
+The [Stage 6.3 archive](stage63/) retains its successful summaries,
+calibrations, native tick distributions, raw sample index, disassembly,
+metadata, commands, and logs. Selected failed-attempt diagnostics are
+labeled separately and excluded from aggregates.
+
+Each archive's `SHA256SUMS` covers its repository files and excludes
+itself. The unchanged manifest in this directory covers the original 13
+Stage 3–5 files. The original Stage 6.3 manifest includes the external
+`timer_stage63_raw.u64` file. `RAW_ASSET_SHA256SUMS` covers its separate
+gzip asset. Run these commands from the repository root:
+
+```bash
+python3 lowlat/docs/benchmarks/verify_evidence.py --historical-only
+(cd lowlat/docs/benchmarks/stage62 && sha256sum --check SOURCE_SHA256SUMS)
+python3 lowlat/scripts/spsc_stage62_report.py lowlat/docs/benchmarks/stage62 --verify
+(cd lowlat/docs/benchmarks/stage63 && sha256sum --check SHA256SUMS)
+python3 lowlat/scripts/timer_stage63_report.py lowlat/docs/benchmarks/stage63 --verify --summary-only
+python3 lowlat/docs/benchmarks/verify_evidence.py
+summary=$(mktemp)
+python3 lowlat/scripts/benchmark_summary.py > "$summary"
+cmp lowlat/docs/benchmarks/benchmark_summary.md "$summary"
+```
+
+Summary verification validates inventories, arithmetic, native units,
+calibration rejection, and matching CSV and JSON summaries. It does not
+recompute distributions from raw samples. Default verification exits 0
+when all repository-resident checks pass. `--full` adds original raw-data
+checksum and sample-distribution verification and fails when required
+samples are missing. An invalid or missing input exits nonzero. Optional
+`--stage62` and `--stage63` on the summary generator accept exact copies of
+the original run directories. Default paths use the repository archives.
+
+### Restore and verify the raw TSC data
+
+The locally prepared asset is named `lowlat-stage63-timer-raw.u64.gz`.
+Its original stream is 240,000,000 bytes; reproducible gzip compression
+with `gzip -n -9` produced 2,465,987 bytes. The raw stream contains
+30,000,000 little-endian uint64 values. TSC groups remain in ticks because
+calibration drift exceeded the permitted threshold. Set `asset_dir` to
+the directory containing the verified local or subsequently downloaded
+gzip file. Full verification uses Python 3 and the same report verifier
+as summary verification. Extraction also requires gzip and GNU
+coreutils.
+
+```bash
+repo=$PWD
+archive="$repo/lowlat/docs/benchmarks/stage63"
+restored=$(mktemp -d)
+(cd "$asset_dir" && sha256sum --check "$archive/RAW_ASSET_SHA256SUMS")
+gzip -dc -- "$asset_dir/lowlat-stage63-timer-raw.u64.gz" > "$restored/timer_stage63_raw.u64"
+awk '/timer_stage63_raw[.]u64$/ {print $1 "  timer_stage63_raw.u64"}' \
+  "$archive/SOURCE_SHA256SUMS" > "$restored/RAW_SHA256SUMS"
+(cd "$restored" && sha256sum --check RAW_SHA256SUMS)
+python3 lowlat/docs/benchmarks/verify_evidence.py --full --raw "$restored/timer_stage63_raw.u64"
+```
+
+To check the original complete source-run manifest with GNU sha256sum,
+copy the archive contents into the restoration directory, alongside the
+raw file, then verify the manifest there. The original checksums use
+source-run filenames and do not cover the added archive metadata.
+
+```bash
+cp -p "$archive"/. "$restored"/
+(cd "$restored" && sha256sum --check SOURCE_SHA256SUMS)
+```
+
+### Publish the optional external asset
+
+Publication remains **PENDING**. Keep the existing backup and the verified
+local gzip file. When ready, select or create the intended GitHub release
+manually and attach that file under its exact filename. For a release that
+already exists, the equivalent authenticated GitHub CLI commands are:
+
+```bash
+tag=YOUR_EXISTING_RELEASE_TAG
+gh release upload "$tag" "$asset_dir/lowlat-stage63-timer-raw.u64.gz" \
+  --repo callmemuskaan11-source/cpp-library
+download=$(mktemp -d)
+gh release download "$tag" --pattern 'lowlat-stage63-timer-raw.u64.gz' \
+  --dir "$download" --repo callmemuskaan11-source/cpp-library
+(cd "$download" && sha256sum --check "$archive/RAW_ASSET_SHA256SUMS")
+```
+
+Then use the downloaded directory as `asset_dir` and repeat the complete
+restoration check. Update the inventory with the actual verified release
+asset location only after publication and download verification. Keep both
+compressed and uncompressed raw files outside regular Git storage.
+
+Use the [build and run commands above](#build-and-run) to collect new
+measurements. Different CPUs, host scheduling, virtualization, runtime
+libraries, and affinity can change measured values. The archive verifies
+the captured run; reproducing the methodology does not require matching
+its measured times.

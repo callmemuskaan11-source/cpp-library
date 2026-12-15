@@ -1,0 +1,6 @@
+kind=fresh
+selection=timer_stage63
+build_only=0
+result=incomplete
+stage=timer_stage63
+exit_code=1

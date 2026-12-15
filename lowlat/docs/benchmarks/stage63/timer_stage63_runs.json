@@ -1,0 +1,1769 @@
+{
+  "capabilities": {
+    "x86": "1",
+    "intel": "1",
+    "rdtsc": "1",
+    "rdtscp": "1",
+    "invariant_tsc": "0",
+    "sse2": "1",
+    "hypervisor": "1",
+    "linux_user_tsc_allowed": "1",
+    "cpuid_crystal_hz": "0",
+    "cpuid_numerator": "0",
+    "cpuid_denominator": "0",
+    "cpuid_base_mhz": "0",
+    "verified_cpu": "0",
+    "observed_tsc_aux": "0",
+    "median_calibrated_hz": "2740180064.88192741084",
+    "pre_post_relative_spread": "0.0228731084198466858058",
+    "calibration_status": "unstable"
+  },
+  "calibration_samples": [
+    {
+      "sample": "1",
+      "reference_ns": "120170906",
+      "ticks": "329289921",
+      "first_span_ns": "189",
+      "last_span_ns": "474",
+      "hz": "2740180064.88192741084"
+    },
+    {
+      "sample": "2",
+      "reference_ns": "120219564",
+      "ticks": "329423133",
+      "first_span_ns": "379",
+      "last_span_ns": "284",
+      "hz": "2740179069.35679786699"
+    },
+    {
+      "sample": "3",
+      "reference_ns": "120200772",
+      "ticks": "329371588",
+      "first_span_ns": "190",
+      "last_span_ns": "568",
+      "hz": "2740178640.4499964444"
+    },
+    {
+      "sample": "4",
+      "reference_ns": "120183212",
+      "ticks": "329323709",
+      "first_span_ns": "189",
+      "last_span_ns": "284",
+      "hz": "2740180625.22742361063"
+    },
+    {
+      "sample": "5",
+      "reference_ns": "120286445",
+      "ticks": "329606641",
+      "first_span_ns": "189",
+      "last_span_ns": "378",
+      "hz": "2740181081.91658669431"
+    }
+  ],
+  "median_hz": 2740180064.8819275,
+  "post_calibration_samples": [
+    {
+      "sample": "1",
+      "reference_ns": "120106640",
+      "ticks": "336641123",
+      "first_span_ns": "93",
+      "last_span_ns": "92",
+      "hz": "2802851890.619869143"
+    },
+    {
+      "sample": "2",
+      "reference_ns": "120068787",
+      "ticks": "336535316",
+      "first_span_ns": "0",
+      "last_span_ns": "185",
+      "hz": "2802854300.51025667484"
+    },
+    {
+      "sample": "3",
+      "reference_ns": "120105298",
+      "ticks": "336637629",
+      "first_span_ns": "0",
+      "last_span_ns": "278",
+      "hz": "2802854117.22636914812"
+    },
+    {
+      "sample": "4",
+      "reference_ns": "120059624",
+      "ticks": "336509430",
+      "first_span_ns": "92",
+      "last_span_ns": "93",
+      "hz": "2802852605.96851444407"
+    },
+    {
+      "sample": "5",
+      "reference_ns": "120111822",
+      "ticks": "336656030",
+      "first_span_ns": "93",
+      "last_span_ns": "93",
+      "hz": "2802855076.16394329607"
+    }
+  ],
+  "combined_variation_percent": 2.2873108419846684,
+  "variation_percent": 8.909876476877764e-05,
+  "calibrated_conversion_available": false,
+  "overhead_batches": [
+    {
+      "method": "steady_clock",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "52685824",
+      "ns_per_operation": "52.6858239999999999996",
+      "operations_per_second": "18980437.6980039260652"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "10114423",
+      "ns_per_operation": "10.1144230000000000004",
+      "operations_per_second": "98868714.5079852800336"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "15868338",
+      "ns_per_operation": "15.8683379999999999996",
+      "operations_per_second": "63018571.9512654696409"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "40237611",
+      "ns_per_operation": "40.2376109999999999993",
+      "operations_per_second": "24852370.0872797840802"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "16930237",
+      "ns_per_operation": "16.9302369999999999996",
+      "operations_per_second": "59065918.5692438918595"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "1",
+      "operations": "1000000",
+      "reference_ns": "31883087",
+      "ns_per_operation": "31.8830870000000000004",
+      "operations_per_second": "31364591.5152444303785"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "7319833",
+      "ns_per_operation": "7.31983300000000000011",
+      "operations_per_second": "136615138.624064237534"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "13766194",
+      "ns_per_operation": "13.7661940000000000001",
+      "operations_per_second": "72641719.2725890685542"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "42174369",
+      "ns_per_operation": "42.1743689999999999997",
+      "operations_per_second": "23711083.8575913251952"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "16625106",
+      "ns_per_operation": "16.6251060000000000002",
+      "operations_per_second": "60149992.4271159534255"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "32339813",
+      "ns_per_operation": "32.3398130000000000005",
+      "operations_per_second": "30921638.2914768245573"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "2",
+      "operations": "1000000",
+      "reference_ns": "20439763",
+      "ns_per_operation": "20.4397629999999999994",
+      "operations_per_second": "48924246.332993195665"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "13350561",
+      "ns_per_operation": "13.3505610000000000002",
+      "operations_per_second": "74903219.422764331779"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "41385950",
+      "ns_per_operation": "41.3859500000000000014",
+      "operations_per_second": "24162789.5457274751461"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "16671102",
+      "ns_per_operation": "16.6711020000000000006",
+      "operations_per_second": "59984037.0480607700665"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "31732141",
+      "ns_per_operation": "31.7321410000000000001",
+      "operations_per_second": "31513789.1262994198842"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "20845032",
+      "ns_per_operation": "20.8450320000000000002",
+      "operations_per_second": "47973061.3989942543631"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "3",
+      "operations": "1000000",
+      "reference_ns": "7420155",
+      "ns_per_operation": "7.42015499999999999983",
+      "operations_per_second": "134768074.251818189776"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "45940069",
+      "ns_per_operation": "45.9400689999999999984",
+      "operations_per_second": "21767490.1620195650994"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "17571134",
+      "ns_per_operation": "17.5711339999999999993",
+      "operations_per_second": "56911523.1834211724745"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "31487628",
+      "ns_per_operation": "31.4876280000000000007",
+      "operations_per_second": "31758505.2770567538464"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "20940634",
+      "ns_per_operation": "20.9406339999999999996",
+      "operations_per_second": "47754046.0331812303302"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "8010891",
+      "ns_per_operation": "8.01089099999999999964",
+      "operations_per_second": "124830059.477778439374"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "4",
+      "operations": "1000000",
+      "reference_ns": "13652083",
+      "ns_per_operation": "13.6520830000000000003",
+      "operations_per_second": "73248895.4249692153171"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "16999927",
+      "ns_per_operation": "16.9999269999999999999",
+      "operations_per_second": "58823782.0080050931974"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "32204137",
+      "ns_per_operation": "32.204136999999999999",
+      "operations_per_second": "31051911.1255799216106"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "20539808",
+      "ns_per_operation": "20.5398079999999999996",
+      "operations_per_second": "48685946.8209245188664"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "7381933",
+      "ns_per_operation": "7.38193299999999999993",
+      "operations_per_second": "135465873.234016076822"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "13645975",
+      "ns_per_operation": "13.6459749999999999997",
+      "operations_per_second": "73281681.9611643726457"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "5",
+      "operations": "1000000",
+      "reference_ns": "41585115",
+      "ns_per_operation": "41.5851149999999999997",
+      "operations_per_second": "24047065.8792214473851"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "33251969",
+      "ns_per_operation": "33.2519689999999999985",
+      "operations_per_second": "30073407.0815475618911"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "21137577",
+      "ns_per_operation": "21.1375769999999999996",
+      "operations_per_second": "47309112.1087341278508"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "7381933",
+      "ns_per_operation": "7.38193299999999999993",
+      "operations_per_second": "135465873.234016076822"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "13888636",
+      "ns_per_operation": "13.8886359999999999997",
+      "operations_per_second": "72001310.9998706856422"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "41993252",
+      "ns_per_operation": "41.9932519999999999995",
+      "operations_per_second": "23813349.8210617267741"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "6",
+      "operations": "1000000",
+      "reference_ns": "17194555",
+      "ns_per_operation": "17.1945550000000000005",
+      "operations_per_second": "58157945.931139247281"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "21336834",
+      "ns_per_operation": "21.3368339999999999997",
+      "operations_per_second": "46867309.3674534844286"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "7296048",
+      "ns_per_operation": "7.29604799999999999996",
+      "operations_per_second": "137060501.794944331501"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "13731582",
+      "ns_per_operation": "13.7315819999999999997",
+      "operations_per_second": "72824820.9128416521853"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "41853782",
+      "ns_per_operation": "41.8537819999999999993",
+      "operations_per_second": "23892703.4120835244958"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "17113483",
+      "ns_per_operation": "17.1134830000000000005",
+      "operations_per_second": "58433458.5776606667387"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "7",
+      "operations": "1000000",
+      "reference_ns": "31994422",
+      "ns_per_operation": "31.9944220000000000004",
+      "operations_per_second": "31255448.2153170324509"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "7356575",
+      "ns_per_operation": "7.35657500000000000003",
+      "operations_per_second": "135932821.999367912373"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "14571272",
+      "ns_per_operation": "14.5712720000000000003",
+      "operations_per_second": "68628188.3970047364419"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "42096073",
+      "ns_per_operation": "42.0960729999999999987",
+      "operations_per_second": "23755184.9551382144364"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "17325789",
+      "ns_per_operation": "17.3257890000000000005",
+      "operations_per_second": "57717429.2033684584276"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "33557564",
+      "ns_per_operation": "33.5575640000000000006",
+      "operations_per_second": "29799540.8725138690043"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "8",
+      "operations": "1000000",
+      "reference_ns": "28026690",
+      "ns_per_operation": "28.0266900000000000002",
+      "operations_per_second": "35680274.7666599230943"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "17564193",
+      "ns_per_operation": "17.5641930000000000001",
+      "operations_per_second": "56934013.4215104559589"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "48766772",
+      "ns_per_operation": "48.7667719999999999987",
+      "operations_per_second": "20505765.6881616031515"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "18210828",
+      "ns_per_operation": "18.2108279999999999998",
+      "operations_per_second": "54912385.093088573456"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "33018285",
+      "ns_per_operation": "33.0182849999999999992",
+      "operations_per_second": "30286248.9678067773657"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "20598853",
+      "ns_per_operation": "20.5988529999999999999",
+      "operations_per_second": "48546392.3646622460001"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "9",
+      "operations": "1000000",
+      "reference_ns": "7482718",
+      "ns_per_operation": "7.48271799999999999995",
+      "operations_per_second": "133641278.476617720997"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "43329187",
+      "ns_per_operation": "43.3291870000000000004",
+      "operations_per_second": "23079131.3947339930473"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "17423058",
+      "ns_per_operation": "17.423058",
+      "operations_per_second": "57395205.8243736547265"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "32458552",
+      "ns_per_operation": "32.4585520000000000013",
+      "operations_per_second": "30808521.5877775447279"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "20811066",
+      "ns_per_operation": "20.8110660000000000005",
+      "operations_per_second": "48051358.829960944815"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "7482625",
+      "ns_per_operation": "7.48262500000000000018",
+      "operations_per_second": "133642939.476453784599"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "10",
+      "operations": "1000000",
+      "reference_ns": "13692897",
+      "ns_per_operation": "13.6928969999999999999",
+      "operations_per_second": "73030564.6788988480694"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "17740683",
+      "ns_per_operation": "17.7406829999999999994",
+      "operations_per_second": "56367615.6098386967387"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "32117049",
+      "ns_per_operation": "32.1170490000000000003",
+      "operations_per_second": "31136110.9172888206504"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "20304735",
+      "ns_per_operation": "20.3047350000000000007",
+      "operations_per_second": "49249596.2148730333101"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "7269949",
+      "ns_per_operation": "7.26994900000000000015",
+      "operations_per_second": "137552546.792281486429"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "13835421",
+      "ns_per_operation": "13.8354210000000000004",
+      "operations_per_second": "72278248.7067072263308"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "11",
+      "operations": "1000000",
+      "reference_ns": "43015356",
+      "ns_per_operation": "43.0153560000000000016",
+      "operations_per_second": "23247511.8885451046826"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "33392550",
+      "ns_per_operation": "33.3925499999999999996",
+      "operations_per_second": "29946799.5106692959962"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "21399304",
+      "ns_per_operation": "21.3993039999999999992",
+      "operations_per_second": "46730491.7954340944925"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "7181473",
+      "ns_per_operation": "7.18147300000000000019",
+      "operations_per_second": "139247199.007780158747"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "13538989",
+      "ns_per_operation": "13.5389890000000000002",
+      "operations_per_second": "73860758.731689640932"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "46117946",
+      "ns_per_operation": "46.1179459999999999988",
+      "operations_per_second": "21683532.913629761395"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "12",
+      "operations": "1000000",
+      "reference_ns": "17097935",
+      "ns_per_operation": "17.0979349999999999995",
+      "operations_per_second": "58486595.018638215668"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "21439285",
+      "ns_per_operation": "21.4392850000000000001",
+      "operations_per_second": "46643346.5481707995386"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "7298362",
+      "ns_per_operation": "7.29836200000000000004",
+      "operations_per_second": "137017045.742592652983"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "13694007",
+      "ns_per_operation": "13.6940069999999999998",
+      "operations_per_second": "73024645.0144212720188"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "41920416",
+      "ns_per_operation": "41.9204160000000000015",
+      "operations_per_second": "23854725.1057813930092"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "16917188",
+      "ns_per_operation": "16.9171879999999999998",
+      "operations_per_second": "59111478.8107810825313"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "13",
+      "operations": "1000000",
+      "reference_ns": "32936194",
+      "ns_per_operation": "32.9361939999999999984",
+      "operations_per_second": "30361735.1780233016598"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "9640760",
+      "ns_per_operation": "9.6407599999999999997",
+      "operations_per_second": "103726262.244885258006"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "15576811",
+      "ns_per_operation": "15.5768109999999999999",
+      "operations_per_second": "64197992.7727183696334"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "56910656",
+      "ns_per_operation": "56.9106560000000000002",
+      "operations_per_second": "17571401.74240831102"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "18151320",
+      "ns_per_operation": "18.1513199999999999996",
+      "operations_per_second": "55092412.0119087757812"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "37413868",
+      "ns_per_operation": "37.4138679999999999998",
+      "operations_per_second": "26728057.093695845615"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "14",
+      "operations": "1000000",
+      "reference_ns": "31831168",
+      "ns_per_operation": "31.8311680000000000006",
+      "operations_per_second": "31415749.4943320961393"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "13933615",
+      "ns_per_operation": "13.9336149999999999996",
+      "operations_per_second": "71768884.0979171593281"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "42948443",
+      "ns_per_operation": "42.9484430000000000013",
+      "operations_per_second": "23283731.1471337855019"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "16926535",
+      "ns_per_operation": "16.9265349999999999992",
+      "operations_per_second": "59078836.8676755165798"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "31859580",
+      "ns_per_operation": "31.8595800000000000003",
+      "operations_per_second": "31387733.2971746645744"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "20870668",
+      "ns_per_operation": "20.8706679999999999992",
+      "operations_per_second": "47914134.8039267358363"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "15",
+      "operations": "1000000",
+      "reference_ns": "7446532",
+      "ns_per_operation": "7.4465320000000000001",
+      "operations_per_second": "134290700.691274810873"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "41280445",
+      "ns_per_operation": "41.2804449999999999998",
+      "operations_per_second": "24224545.060015704772"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "17030097",
+      "ns_per_operation": "17.0300970000000000005",
+      "operations_per_second": "58719571.591400800593"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "32054393",
+      "ns_per_operation": "32.0543930000000000004",
+      "operations_per_second": "31196971.9719852439575"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "20463547",
+      "ns_per_operation": "20.4635470000000000007",
+      "operations_per_second": "48867383.5479254891652"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "7405070",
+      "ns_per_operation": "7.40506999999999999994",
+      "operations_per_second": "135042612.696436360493"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "16",
+      "operations": "1000000",
+      "reference_ns": "13670962",
+      "ns_per_operation": "13.6709620000000000003",
+      "operations_per_second": "73147741.9072630002192"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "17049348",
+      "ns_per_operation": "17.0493479999999999995",
+      "operations_per_second": "58653269.3215013266199"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "32996259",
+      "ns_per_operation": "32.9962589999999999987",
+      "operations_per_second": "30306465.9542162037214"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "20652069",
+      "ns_per_operation": "20.6520689999999999993",
+      "operations_per_second": "48421298.6117758951914"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "7308728",
+      "ns_per_operation": "7.30872799999999999982",
+      "operations_per_second": "136822713.884002797757"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "13849581",
+      "ns_per_operation": "13.8495810000000000002",
+      "operations_per_second": "72204350.4420819662337"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "17",
+      "operations": "1000000",
+      "reference_ns": "41469706",
+      "ns_per_operation": "41.4697059999999999985",
+      "operations_per_second": "24113988.1724746252112"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "33140171",
+      "ns_per_operation": "33.1401710000000000005",
+      "operations_per_second": "30174859.3874183690841"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "20744247",
+      "ns_per_operation": "20.7442470000000000006",
+      "operations_per_second": "48206136.3808481455126"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "7722419",
+      "ns_per_operation": "7.72241899999999999995",
+      "operations_per_second": "129493103.132580607191"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "14214314",
+      "ns_per_operation": "14.2143140000000000002",
+      "operations_per_second": "70351618.7977836988794"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "43371019",
+      "ns_per_operation": "43.3710190000000000016",
+      "operations_per_second": "23056871.2254604854916"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "18",
+      "operations": "1000000",
+      "reference_ns": "17830918",
+      "ns_per_operation": "17.8309180000000000003",
+      "operations_per_second": "56082362.1083334015675"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "20958497",
+      "ns_per_operation": "20.958497",
+      "operations_per_second": "47713345.0934005429881"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "7846896",
+      "ns_per_operation": "7.84689599999999999992",
+      "operations_per_second": "127438926.169022757531"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "13936669",
+      "ns_per_operation": "13.9366689999999999999",
+      "operations_per_second": "71753157.0850968764498"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "42056647",
+      "ns_per_operation": "42.0566469999999999994",
+      "operations_per_second": "23777454.2511674789475"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "16968367",
+      "ns_per_operation": "16.9683670000000000003",
+      "operations_per_second": "58933190.2121164635355"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "19",
+      "operations": "1000000",
+      "reference_ns": "32073829",
+      "ns_per_operation": "32.0738289999999999988",
+      "operations_per_second": "31178067.3271033527053"
+    },
+    {
+      "method": "raw_rdtsc",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "7427929",
+      "ns_per_operation": "7.42792899999999999992",
+      "operations_per_second": "134627027.264261680481"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "13687159",
+      "ns_per_operation": "13.6871589999999999998",
+      "operations_per_second": "73061180.9214753770284"
+    },
+    {
+      "method": "steady_bracket",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "41443330",
+      "ns_per_operation": "41.4433299999999999984",
+      "operations_per_second": "24129335.1668410815437"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "16798911",
+      "ns_per_operation": "16.7989109999999999996",
+      "operations_per_second": "59527668.1923012747684"
+    },
+    {
+      "method": "tsc_bracket",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "32083732",
+      "ns_per_operation": "32.0837320000000000009",
+      "operations_per_second": "31168443.8705572032577"
+    },
+    {
+      "method": "steady_clock",
+      "batch": "20",
+      "operations": "1000000",
+      "reference_ns": "20384882",
+      "ns_per_operation": "20.3848820000000000002",
+      "operations_per_second": "49055962.1586232385343"
+    }
+  ],
+  "overhead_summary": {
+    "steady_clock": {
+      "min": 20.304735,
+      "median": 20.85785,
+      "mean": 23.32052415,
+      "max": 52.685824,
+      "operations_per_second": 47943579.995061815
+    },
+    "raw_rdtsc": {
+      "min": 7.181473,
+      "median": 7.4126125,
+      "mean": 7.6897626,
+      "max": 10.114423,
+      "operations_per_second": 134905203.79960507
+    },
+    "ordered_rdtsc": {
+      "min": 13.350561,
+      "median": 13.800807500000001,
+      "mean": 14.18346295,
+      "max": 17.564193,
+      "operations_per_second": 72459528.1834052
+    },
+    "steady_bracket": {
+      "min": 40.237611,
+      "median": 42.076359999999994,
+      "mean": 43.4948072,
+      "max": 56.910656,
+      "operations_per_second": 23766314.38651062
+    },
+    "ordered_rdtscp": {
+      "min": 16.625106,
+      "median": 17.0736415,
+      "mean": 17.22882605,
+      "max": 18.210828,
+      "operations_per_second": 58569813.59248992
+    },
+    "tsc_bracket": {
+      "min": 31.487628,
+      "median": 32.271975,
+      "mean": 32.69976115,
+      "max": 37.413868,
+      "operations_per_second": 30986637.787120253
+    }
+  },
+  "distributions": [
+    {
+      "method": "steady_clock",
+      "kind": "consecutive",
+      "repetition": "1",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "22.0484380000000008692",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "70059",
+      "zeros": "777224",
+      "min_positive": "92"
+    },
+    {
+      "method": "raw_rdtsc",
+      "kind": "consecutive",
+      "repetition": "1",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "18",
+      "mean": "21.2609250000000002956",
+      "p50": "20",
+      "p90": "20",
+      "p99": "29",
+      "p999": "246",
+      "max": "135179",
+      "zeros": "0",
+      "min_positive": "18"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "kind": "consecutive",
+      "repetition": "1",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "33",
+      "mean": "44.5790719999999964784",
+      "p50": "40",
+      "p90": "50",
+      "p99": "56",
+      "p999": "290",
+      "max": "228545",
+      "zeros": "0",
+      "min_positive": "33"
+    },
+    {
+      "method": "steady_bracket",
+      "kind": "bracket",
+      "repetition": "1",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "21.7004799999999988813",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "78666",
+      "zeros": "780004",
+      "min_positive": "92"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "kind": "consecutive",
+      "repetition": "1",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "39",
+      "mean": "48.7376620000000002619",
+      "p50": "46",
+      "p90": "46",
+      "p99": "56",
+      "p999": "288",
+      "max": "226695",
+      "zeros": "0",
+      "min_positive": "39"
+    },
+    {
+      "method": "tsc_bracket",
+      "kind": "bracket",
+      "repetition": "1",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "47.1542889999999985662",
+      "p50": "46",
+      "p90": "49",
+      "p99": "56",
+      "p999": "62",
+      "max": "235581",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "raw_rdtsc",
+      "kind": "consecutive",
+      "repetition": "2",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "18",
+      "mean": "24.3963460000000011973",
+      "p50": "20",
+      "p90": "21",
+      "p99": "32",
+      "p999": "246",
+      "max": "523346",
+      "zeros": "0",
+      "min_positive": "18"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "kind": "consecutive",
+      "repetition": "2",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "44.1312369999999987158",
+      "p50": "40",
+      "p90": "43",
+      "p99": "55",
+      "p999": "286",
+      "max": "446900",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "steady_bracket",
+      "kind": "bracket",
+      "repetition": "2",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "21.0023300000000006094",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "40906",
+      "zeros": "783631",
+      "min_positive": "92"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "kind": "consecutive",
+      "repetition": "2",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "39",
+      "mean": "49.0545290000000022701",
+      "p50": "46",
+      "p90": "49",
+      "p99": "56",
+      "p999": "286",
+      "max": "211854",
+      "zeros": "0",
+      "min_positive": "39"
+    },
+    {
+      "method": "tsc_bracket",
+      "kind": "bracket",
+      "repetition": "2",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "47.5927909999999982915",
+      "p50": "46",
+      "p90": "49",
+      "p99": "56",
+      "p999": "64",
+      "max": "407583",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "steady_clock",
+      "kind": "consecutive",
+      "repetition": "2",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "21.0212439999999993745",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "65895",
+      "zeros": "783350",
+      "min_positive": "92"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "kind": "consecutive",
+      "repetition": "3",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "33",
+      "mean": "44.2345949999999987767",
+      "p50": "40",
+      "p90": "43",
+      "p99": "53",
+      "p999": "286",
+      "max": "437261",
+      "zeros": "0",
+      "min_positive": "33"
+    },
+    {
+      "method": "steady_bracket",
+      "kind": "bracket",
+      "repetition": "3",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "22.3951059999999984029",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "130308",
+      "zeros": "785050",
+      "min_positive": "92"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "kind": "consecutive",
+      "repetition": "3",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "39",
+      "mean": "50.8427670000000020423",
+      "p50": "46",
+      "p90": "53",
+      "p99": "59",
+      "p999": "292",
+      "max": "384113",
+      "zeros": "0",
+      "min_positive": "39"
+    },
+    {
+      "method": "tsc_bracket",
+      "kind": "bracket",
+      "repetition": "3",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "46.302227999999999497",
+      "p50": "46",
+      "p90": "49",
+      "p99": "56",
+      "p999": "65",
+      "max": "89626",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "steady_clock",
+      "kind": "consecutive",
+      "repetition": "3",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "27.3014809999999989998",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "186",
+      "max": "827197",
+      "zeros": "749009",
+      "min_positive": "92"
+    },
+    {
+      "method": "raw_rdtsc",
+      "kind": "consecutive",
+      "repetition": "3",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "18",
+      "mean": "22.3593580000000002883",
+      "p50": "18",
+      "p90": "29",
+      "p99": "32",
+      "p999": "258",
+      "max": "181626",
+      "zeros": "0",
+      "min_positive": "18"
+    },
+    {
+      "method": "steady_bracket",
+      "kind": "bracket",
+      "repetition": "4",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "23.6119410000000016225",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "93382",
+      "zeros": "765474",
+      "min_positive": "92"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "kind": "consecutive",
+      "repetition": "4",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "39",
+      "mean": "50.6184820000000001983",
+      "p50": "45",
+      "p90": "53",
+      "p99": "59",
+      "p999": "290",
+      "max": "452368",
+      "zeros": "0",
+      "min_positive": "39"
+    },
+    {
+      "method": "tsc_bracket",
+      "kind": "bracket",
+      "repetition": "4",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "47.7244120000000009441",
+      "p50": "46",
+      "p90": "53",
+      "p99": "59",
+      "p999": "62",
+      "max": "258917",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "steady_clock",
+      "kind": "consecutive",
+      "repetition": "4",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "21.6529780000000009466",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "50439",
+      "zeros": "774793",
+      "min_positive": "92"
+    },
+    {
+      "method": "raw_rdtsc",
+      "kind": "consecutive",
+      "repetition": "4",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "18",
+      "mean": "21.4369979999999991094",
+      "p50": "20",
+      "p90": "24",
+      "p99": "29",
+      "p999": "242",
+      "max": "130829",
+      "zeros": "0",
+      "min_positive": "18"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "kind": "consecutive",
+      "repetition": "4",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "33",
+      "mean": "44.5538700000000034152",
+      "p50": "40",
+      "p90": "50",
+      "p99": "56",
+      "p999": "290",
+      "max": "264466",
+      "zeros": "0",
+      "min_positive": "33"
+    },
+    {
+      "method": "ordered_rdtscp",
+      "kind": "consecutive",
+      "repetition": "5",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "39",
+      "mean": "50.4404249999999976239",
+      "p50": "46",
+      "p90": "53",
+      "p99": "65",
+      "p999": "294",
+      "max": "305385",
+      "zeros": "0",
+      "min_positive": "39"
+    },
+    {
+      "method": "tsc_bracket",
+      "kind": "bracket",
+      "repetition": "5",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "36",
+      "mean": "47.2984129999999964866",
+      "p50": "45",
+      "p90": "53",
+      "p99": "59",
+      "p999": "62",
+      "max": "138450",
+      "zeros": "0",
+      "min_positive": "36"
+    },
+    {
+      "method": "steady_clock",
+      "kind": "consecutive",
+      "repetition": "5",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "21.7414559999999994488",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "180377",
+      "zeros": "778093",
+      "min_positive": "92"
+    },
+    {
+      "method": "raw_rdtsc",
+      "kind": "consecutive",
+      "repetition": "5",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "18",
+      "mean": "21.1977679999999999438",
+      "p50": "20",
+      "p90": "21",
+      "p99": "35",
+      "p999": "243",
+      "max": "73443",
+      "zeros": "0",
+      "min_positive": "18"
+    },
+    {
+      "method": "ordered_rdtsc",
+      "kind": "consecutive",
+      "repetition": "5",
+      "unit": "ticks",
+      "samples": "1000000",
+      "min": "33",
+      "mean": "99.9197240000000022064",
+      "p50": "39",
+      "p90": "50",
+      "p99": "50",
+      "p999": "288",
+      "max": "54418915",
+      "zeros": "0",
+      "min_positive": "33"
+    },
+    {
+      "method": "steady_bracket",
+      "kind": "bracket",
+      "repetition": "5",
+      "unit": "ns",
+      "samples": "1000000",
+      "min": "0",
+      "mean": "22.1767830000000003565",
+      "p50": "0",
+      "p90": "93",
+      "p99": "93",
+      "p999": "93",
+      "max": "69411",
+      "zeros": "777357",
+      "min_positive": "92"
+    }
+  ],
+  "median_distributions": [
+    {
+      "method": "steady_clock",
+      "unit": "ns",
+      "samples": 1000000,
+      "min": 0,
+      "mean": 21.741456,
+      "p50": 0,
+      "p90": 93,
+      "p99": 93,
+      "p999": 93,
+      "max": 70059,
+      "zeros": 777224,
+      "min_positive": 92
+    },
+    {
+      "method": "raw_rdtsc",
+      "unit": "ticks",
+      "samples": 1000000,
+      "min": 18,
+      "mean": 21.436998,
+      "p50": 20,
+      "p90": 21,
+      "p99": 32,
+      "p999": 246,
+      "max": 135179,
+      "zeros": 0,
+      "min_positive": 18
+    },
+    {
+      "method": "ordered_rdtsc",
+      "unit": "ticks",
+      "samples": 1000000,
+      "min": 33,
+      "mean": 44.55387,
+      "p50": 40,
+      "p90": 50,
+      "p99": 55,
+      "p999": 288,
+      "max": 437261,
+      "zeros": 0,
+      "min_positive": 33
+    },
+    {
+      "method": "steady_bracket",
+      "unit": "ns",
+      "samples": 1000000,
+      "min": 0,
+      "mean": 22.176783,
+      "p50": 0,
+      "p90": 93,
+      "p99": 93,
+      "p999": 93,
+      "max": 78666,
+      "zeros": 780004,
+      "min_positive": 92
+    },
+    {
+      "method": "ordered_rdtscp",
+      "unit": "ticks",
+      "samples": 1000000,
+      "min": 39,
+      "mean": 50.440425,
+      "p50": 46,
+      "p90": 53,
+      "p99": 59,
+      "p999": 290,
+      "max": 305385,
+      "zeros": 0,
+      "min_positive": 39
+    },
+    {
+      "method": "tsc_bracket",
+      "unit": "ticks",
+      "samples": 1000000,
+      "min": 36,
+      "mean": 47.298413,
+      "p50": 46,
+      "p90": 49,
+      "p99": 56,
+      "p999": 62,
+      "max": 235581,
+      "zeros": 0,
+      "min_positive": 36
+    }
+  ],
+  "controlled_intervals": [
+    {
+      "requested_ns": "100000",
+      "reference_ns": "384009",
+      "ticks": "1052337",
+      "first_span_ns": "284",
+      "last_span_ns": "379"
+    },
+    {
+      "requested_ns": "100000",
+      "reference_ns": "295403",
+      "ticks": "809419",
+      "first_span_ns": "190",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "100000",
+      "reference_ns": "331092",
+      "ticks": "907205",
+      "first_span_ns": "189",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "1000000",
+      "reference_ns": "1251237",
+      "ticks": "3428802",
+      "first_span_ns": "189",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "1000000",
+      "reference_ns": "1255876",
+      "ticks": "3441295",
+      "first_span_ns": "189",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "1000000",
+      "reference_ns": "1264963",
+      "ticks": "3466203",
+      "first_span_ns": "190",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "20000000",
+      "reference_ns": "20285555",
+      "ticks": "55586141",
+      "first_span_ns": "190",
+      "last_span_ns": "284"
+    },
+    {
+      "requested_ns": "20000000",
+      "reference_ns": "20087658",
+      "ticks": "55043872",
+      "first_span_ns": "189",
+      "last_span_ns": "378"
+    },
+    {
+      "requested_ns": "20000000",
+      "reference_ns": "20347892",
+      "ticks": "55757143",
+      "first_span_ns": "190",
+      "last_span_ns": "379"
+    },
+    {
+      "requested_ns": "100000000",
+      "reference_ns": "100281334",
+      "ticks": "274789125",
+      "first_span_ns": "189",
+      "last_span_ns": "379"
+    },
+    {
+      "requested_ns": "100000000",
+      "reference_ns": "100220181",
+      "ticks": "274621581",
+      "first_span_ns": "189",
+      "last_span_ns": "379"
+    },
+    {
+      "requested_ns": "100000000",
+      "reference_ns": "100225279",
+      "ticks": "280831200",
+      "first_span_ns": "189",
+      "last_span_ns": "371"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+Calibration Hz: 2740180064.882 2740179069.357 2740178640.450 2740180625.227 2740181081.917
+Min / median / max Hz: 2740178640.450 / 2740180064.882 / 2740181081.917; spread 0.000089%
+Post-run calibration Hz: 2802851890.620 2802854300.510 2802854117.226 2802852605.969 2802855076.164
+Combined spread: 2.287311%
+Tick conversion: withheld (spread exceeds 0.5 percent)
+Operation | min / median / mean / max ns/op | median M/s
+steady_clock 20.305 20.858 23.321 52.686 47.944
+raw_rdtsc 7.181 7.413 7.690 10.114 134.905
+ordered_rdtsc 13.351 13.801 14.183 17.564 72.460
+steady_bracket 40.238 42.076 43.495 56.911 23.766
+ordered_rdtscp 16.625 17.074 17.229 18.211 58.570
+tsc_bracket 31.488 32.272 32.700 37.414 30.987
+Method | units | samples/min/mean/p50/p90/p99/p99.9/max/zeros/min-positive (run medians)
+steady_clock ns 1000000 0 21.741 0 93 93 93 70059 777224 92
+raw_rdtsc ticks 1000000 18 21.437 20 21 32 246 135179 0 18
+ordered_rdtsc ticks 1000000 33 44.554 40 50 55 288 437261 0 33
+steady_bracket ns 1000000 0 22.177 0 93 93 93 78666 780004 92
+ordered_rdtscp ticks 1000000 39 50.440 46 53 59 290 305385 0 39
+tsc_bracket ticks 1000000 36 47.298 46 49 56 62 235581 0 36

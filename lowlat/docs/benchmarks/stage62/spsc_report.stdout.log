@@ -1,0 +1,24 @@
+Validated 25 throughput runs, 25 round-trip runs and timer calibration.
+Affinity distinct cores according to guest topology 0 2
+cpu=0.0
+pinned_workers=1.0
+samples=1000000.0
+batched_average_ns=21.116405
+zero_samples=782700.0
+min_positive_ns=91.0
+p50_ns=0.0
+p99_ns=92.0
+p999_ns=92.0
+Queue | bytes | align | min/median/max M/s | ns/element | vs StdQueue/V1/MutexRing
+V1 8208 8 64.457 72.703 86.684 13.755 14.480 1.000 12.910
+V2 8320 64 38.817 81.082 82.713 12.333 16.149 1.115 14.398
+V3 8320 64 102.176 220.061 249.477 4.544 43.830 3.027 39.077
+MutexRing 8248 8 5.115 5.632 5.871 177.571 1.122 0.077 1.000
+MutexStdQueue 120 8 3.442 5.021 5.349 199.172 1.000 0.069 0.892
+Mutex bytes 40 std::queue underlying container bytes 80
+Queue | median min/mean/p50/p90/p99/p99.9/max ns | median M round trips/s | std::queue ratios
+V1 0.00 673.55 458.00 1368.00 1648.00 14720.00 631583.00 1.399 3.738 2.187 2.835 3.183
+V2 0.00 696.95 548.00 1192.00 1648.00 14912.00 1351532.00 1.355 3.124 2.510 2.835 3.142
+V3 0.00 572.31 366.00 1280.00 1648.00 11776.00 1106264.00 1.624 4.678 2.337 2.835 3.978
+MutexRing 183.00 2149.44 1736.00 2960.00 4736.00 50944.00 4488878.00 0.453 0.986 1.011 0.986 0.920
+MutexStdQueue 200.00 2104.21 1712.00 2992.00 4672.00 46848.00 1893498.00 0.463 1.000 1.000 1.000 1.000

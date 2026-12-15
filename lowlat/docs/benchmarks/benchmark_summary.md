@@ -8,15 +8,16 @@ A ratio below 1× favors the baseline. A dash denotes an unavailable ratio.
 ## Reproduce
 
 ```bash
-python3 lowlat/scripts/benchmark_summary.py \
-  --stage62 "$stage62" --stage63 "$stage63" > /tmp/lowlat-benchmark-summary.md
-cmp /tmp/lowlat-benchmark-summary.md lowlat/docs/benchmarks/benchmark_summary.md
+summary=$(mktemp)
+python3 lowlat/scripts/benchmark_summary.py > "$summary"
+cmp "$summary" lowlat/docs/benchmarks/benchmark_summary.md
 ```
 
-Set `stage62` and `stage63` to the verified run directories listed in the
-[inventory](benchmark_inventory.md). The same command accepts an exact
-backup or a future permanent archive. `--archive` selects the historical
-archive; its checksum inventory must match the checked-in archive.
+The default inputs are the repository-resident Stage 6.2 and Stage 6.3
+archives. Use `--stage62` and `--stage63` to select a verified original run
+or an exact backup. `--archive` can select a copy of the historical archive
+with the same checksum inventory. Summary verification does not require the
+external raw samples. Use `--full --raw PATH` to verify restored samples too.
 
 ## Cross-component comparison
 

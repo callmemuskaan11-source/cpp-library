@@ -24,8 +24,9 @@ documents the unified wrapper and native commands.
 | CPU model, compiler version, and flags with every result | PARTIALLY COMPLETE | Historical context is split between native outputs, the design notes, and logger JSON. The old standalone timer emits no environment metadata. Fresh runs capture the available common metadata alongside native results. |
 | Reproduce statistical summaries from archived evidence | COMPLETE | The Stage 3–5 archives retain named runs, and CSV/JSON agreement and report regeneration are checked. The Stage 1 timer summary in design notes has no standalone per-run archive in this directory. |
 | Consolidated explanation of why each optimization helped or did not | COMPLETE | The [generated summary](benchmark_summary.md) and Stage 6 design notes analyze the verified workloads and limits. |
-| Permanent Stage 6 evidence archival | PENDING | Verified fresh directories and backups exist; lossless archival is deferred to Step 6.5. |
-| Stage 6 final closeout | PENDING | Step 6.5 will recheck the archive and inventory. |
+| Repository-resident Stage 6 evidence | COMPLETE | Successful run summaries, metadata, logs, and manifests are archived in [stage62](stage62/) and [stage63](stage63/). |
+| External Stage 6.3 raw asset publication | PENDING | Lossless gzip asset prepared and restoration verified locally. |
+| Stage 6 final closeout | COMPLETE | Mandatory comparisons and analysis verified. Publication of the additional raw asset remains pending. |
 
 ## Workloads and preserved results
 
@@ -157,7 +158,7 @@ It contains `spsc_stage62_runs.json`, `spsc_stage62_throughput.csv`,
 logs, environment metadata, and `SHA256SUMS`. The report script at
 [lowlat/scripts/spsc_stage62_report.py](../../scripts/spsc_stage62_report.py)
 checks the individual counts, rotated order, and raw-to-CSV agreement.
-This fresh evidence has not been promoted to the historical archive.
+This fresh evidence is now preserved separately in [stage62](stage62/).
 
 Stage 6.2 adds four queue tests, including a one-million-element FIFO
 stress case with a 120-second CTest timeout. Release passed 209/209,
@@ -285,45 +286,50 @@ missing and skipped cases. The GCC branch was exercised with the
 ASan+UBSan inventory as a fixture. Hosted CI later passed for this commit.
 [Step 6.3 TSan run](https://github.com/callmemuskaan11-source/cpp-library/actions/runs/49512544468)
 
-## Stage 6.4 verification and archival plan
+## Stage 6.5 archive and verification
 
-The [consolidated summary](benchmark_summary.md) is generated from the
-validated individual runs. The original fresh directories and their
-persistent backups have byte-identical manifests and all listed files
-passed SHA-256 verification in both locations. The backups are at
+The [consolidated summary](benchmark_summary.md) regenerates from the
+repository-resident [Stage 6.2 archive](stage62/) and
+[Stage 6.3 archive](stage63/). Only its reproduction instructions changed
+from Step 6.4. The numerical tables are identical. The original fresh
+directories and backups had matching manifests and passed SHA-256
+verification before archival. Source-run manifests are preserved as
+`SOURCE_SHA256SUMS`. Each archive's `SHA256SUMS` covers the files committed
+in that directory, excluding itself. The existing Stage 3–5 manifest still
+covers the same 13 files.
 
-- `~/lowlat-benchmark-backup/fresh-20261215T090655Z-IjmoFXJn` for Stage 6.2.
-- `~/lowlat-benchmark-backup/fresh-20261215T094459Z-c9KdKpxd` for Stage 6.3.
+Stage 6.3 also preserves selected diagnostics from the two rejected
+calibration attempts under `rejected-1-*` and `rejected-2-*`. Their
+original manifests describe the failed source directories, including files
+outside the selected diagnostic subset. No failed-run data enters the
+successful benchmark aggregates.
 
-```bash
-stage62="$HOME/lowlat-benchmark-backup/fresh-20261215T090655Z-IjmoFXJn"
-stage63="$HOME/lowlat-benchmark-backup/fresh-20261215T094459Z-c9KdKpxd"
-(cd "$stage62" && sha256sum --check SHA256SUMS)
-(cd "$stage63" && sha256sum --check SHA256SUMS)
-python3 lowlat/scripts/benchmark_summary.py --stage62 "$stage62" --stage63 "$stage63" \
-  > /tmp/lowlat-benchmark-summary.md
-cmp /tmp/lowlat-benchmark-summary.md lowlat/docs/benchmarks/benchmark_summary.md
-```
+The original Stage 6.3 raw stream is 240,000,000 bytes (228.88 MiB).
+Its lossless gzip asset, `lowlat-stage63-timer-raw.u64.gz`, is 2,465,987 bytes
+(2.35 MiB). The original stream exceeds GitHub's 100 MiB regular-file limit.
+The compressed asset is kept outside Git for separate publication. Its
+digest is in [RAW_ASSET_SHA256SUMS](stage63/RAW_ASSET_SHA256SUMS), while the
+extracted byte stream's digest is in [SOURCE_SHA256SUMS](stage63/SOURCE_SHA256SUMS).
+Local decompression reproduced the original bytes and the full verifier
+recomputed all 30 million raw sample statistics. **External upload is
+pending.** [GitHub file size limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github#file-size-limits)
 
-The Stage 6.3 raw stream contains 30,000,000 little-endian uint64 samples
-and is 240,000,000 bytes (228.88 MiB). It exceeds GitHub's 100 MiB
-regular-file limit. The largest other Stage 6.3 output is its 237,836-byte
-disassembly, and the Stage 6.2 run JSON is 50,762 bytes. Neither exceeds
-that limit. [GitHub file size limits](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github#file-size-limits)
+From the repository root, run
+`python3 lowlat/docs/benchmarks/verify_evidence.py` for repository-resident
+checks. For full raw-data verification, first restore the sample stream
+using the [archive guide](README.md#stage-6-archive-verification), then run
+`python3 lowlat/docs/benchmarks/verify_evidence.py --full --raw "$restored/timer_stage63_raw.u64"`.
+Summary verification explicitly leaves raw samples unverified. The full
+mode requires their presence, original digest, and validated distributions.
+Verification and table regeneration work from a copied repository and a
+different working directory. Negative cases reject corrupt or missing
+summary evidence, a missing raw stream in full mode, an incomplete run,
+and a false calibration status.
 
-For Step 6.5, retain the small CSV, JSON, metadata, index, and manifest
-files alongside a reference to a losslessly compressed raw payload.
-A compressed release asset or separate artifact store can keep the large
-stream out of regular Git history. Record the compressed object's hash,
-retain the original SHA-256 manifest, and verify a fresh extraction
-against the original manifest before publishing an archive. Keep the
-current verified backups until that round trip succeeds. No archival
-object was created in Step 6.4.
-
-The production code, benchmark sources, and test/CI configuration are
-unchanged from Step 6.3. The successful local inventories of 214 Release,
-220 ASan+UBSan and 201 Clang TSan tests remain applicable. Step 6.4
-revalidated those artifacts and did not rerun the suites.
-
-**Remaining Step 6.5 work** is final verification, permanent evidence
-archival, and closing the Stage 6 checklist.
+The existing successful local inventories of 214 Release, 220 ASan+UBSan
+and 201 Clang TSan tests were revalidated without rerunning the suites.
+Production, benchmark, and test sources and CI configuration match the
+verified source revisions. The GCC TSan fallback expects 220 tests.
+The [final Stage 6 checklist](../design_notes.md#stage-65-closeout) records
+the remaining environmental limits separately from external asset
+publication.

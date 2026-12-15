@@ -1,0 +1,4 @@
+(cd /home/muskan/projects/cpp-library && cmake -S /home/muskan/projects/cpp-library/lowlat -B /tmp/lowlat-57-release -G Unix\ Makefiles -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF -DLOWLAT_BUILD_BENCHMARKS=ON -DLOWLAT_SANITIZE= -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+(cd /home/muskan/projects/cpp-library && cmake --build /tmp/lowlat-57-release --config Release --parallel 3 --target bench_spsc)
+(cd /tmp/lowlat-stage62/fresh-20261215T090655Z-IjmoFXJn && env LOWLAT_SPSC_MODE=stage62 timeout --kill-after=15s 600s /tmp/lowlat-57-release/benchmarks/bench_spsc --benchmark_min_warmup_time=0 --benchmark_out=spsc_stage62_runs.json --benchmark_out_format=json)
+(cd /tmp/lowlat-stage62/fresh-20261215T090655Z-IjmoFXJn && python3 /home/muskan/projects/cpp-library/lowlat/scripts/spsc_stage62_report.py /tmp/lowlat-stage62/fresh-20261215T090655Z-IjmoFXJn)

@@ -31,55 +31,112 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
-def verify_manifest(directory, *, fresh):
-    entries = set()
-    for line in (directory / "SHA256SUMS").read_text().splitlines():
+RAW_NAME = "timer_stage63_raw.u64"
+
+
+def manifest_entries(path):
+    entries = {}
+    for line in path.read_text().splitlines():
         match = re.fullmatch(r"([a-f0-9]{64}) [ *](.+)", line)
         if not match:
-            raise ValueError(f"Invalid manifest entry in {directory}: {line}")
+            raise ValueError(f"Invalid manifest entry in {path}: {line}")
         digest, name = match.groups()
-        path = Path(name)
-        if path.name != name.removeprefix("./") or path.name in entries:
+        if Path(name).name != name.removeprefix("./") or Path(name).name in entries:
             raise ValueError(f"Unexpected manifest path or duplicate: {name}")
-        evidence = directory / path.name
-        if evidence.is_symlink() or not evidence.is_file():
-            raise ValueError(f"Missing or non-regular evidence: {evidence}")
-        with evidence.open("rb") as stream:
-            checksum = hashlib.sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                checksum.update(block)
-        if checksum.hexdigest() != digest:
-            raise ValueError(f"Checksum mismatch: {evidence}")
-        entries.add(path.name)
+        entries[Path(name).name] = digest
     if not entries:
-        raise ValueError(f"Empty manifest in {directory}")
-    if fresh:
-        actual = {p.name for p in directory.iterdir() if p.name != "SHA256SUMS"}
-        if entries != actual:
-            raise ValueError(f"Manifest does not cover every output in {directory}")
-        status = dict(line.split("=", 1) for line in (directory / "status.txt").read_text().splitlines())
-        if any(status.get(key) != value for key, value in
-               {"kind": "fresh", "build_only": "0", "result": "complete",
-                "stage": "done", "exit_code": "0"}.items()):
-            raise ValueError(f"Incomplete measurement in {directory}")
+        raise ValueError(f"Empty manifest: {path}")
+    return entries
 
 
-def validate(archive, stage62, stage63):
+def verify_hash(path, expected):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or non-regular evidence: {path}")
+    with path.open("rb") as stream:
+        checksum = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    if checksum.hexdigest() != expected:
+        raise ValueError(f"Checksum mismatch: {path}")
+
+
+def verify_manifest(directory, *, selection=None, raw=None, permanent=False):
+    entries = manifest_entries(directory / "SHA256SUMS")
+    for name, digest in entries.items():
+        verify_hash(directory / name, digest)
+    if selection is None:
+        return
+
+    actual = {p.name for p in directory.iterdir() if p.name != "SHA256SUMS"}
+    if entries.keys() != actual:
+        raise ValueError(f"Manifest does not cover every output in {directory}")
+    status = dict(line.split("=", 1) for line in (directory / "status.txt").read_text().splitlines())
+    if any(status.get(key) != value for key, value in
+           {"kind": "fresh", "build_only": "0", "result": "complete", "selection": selection,
+            "stage": "done", "exit_code": "0"}.items()):
+        raise ValueError(f"Incomplete or incorrect measurement in {directory}")
+
+    source_path = directory / "SOURCE_SHA256SUMS"
+    if permanent and not source_path.is_file():
+        raise ValueError(f"Missing original run manifest in {directory}")
+    if permanent and selection == "timer_stage63":
+        asset_entries = manifest_entries(directory / "RAW_ASSET_SHA256SUMS")
+        if asset_entries.keys() != {"lowlat-stage63-timer-raw.u64.gz"}:
+            raise ValueError(f"Invalid external asset manifest in {directory}")
+    if source_path.is_file():
+        source = manifest_entries(source_path)
+        external = {RAW_NAME} if selection == "timer_stage63" and RAW_NAME not in entries else set()
+        if any(entries.get(name) != digest for name, digest in source.items() if name not in external):
+            raise ValueError(f"Archived files differ from the original run manifest in {directory}")
+        # Failed attempts have separate inventories. Only the copied subset
+        # is verified, and those files never feed the completed run reports.
+        for name in entries:
+            if name.startswith("rejected-") and name.endswith("-SOURCE_SHA256SUMS"):
+                prefix = name.removesuffix("SOURCE_SHA256SUMS")
+                rejected = manifest_entries(directory / name)
+                for copied, digest in entries.items():
+                    if copied.startswith(prefix) and copied != name:
+                        if rejected.get(copied.removeprefix(prefix)) != digest:
+                            raise ValueError(f"Rejected-run file differs from source: {copied}")
+    else:
+        source = entries
+    if selection == "timer_stage63":
+        if RAW_NAME not in source:
+            raise ValueError("Original timer run manifest is missing the raw sample checksum")
+        if raw is not None:
+            verify_hash(raw, source[RAW_NAME])
+            if raw.stat().st_size != 240_000_000:
+                raise ValueError("Expected 240,000,000 raw bytes (30,000,000 uint64 samples)")
+
+
+def validate(archive, stage62, stage63, *, full=False, raw=None):
     # The checked-in manifest anchors the historical archive, including
     # its executable report scripts. Alternate archive paths must match it.
     if (archive / "SHA256SUMS").read_bytes() != (ARCHIVE / "SHA256SUMS").read_bytes():
         raise ValueError("Historical manifest differs from the checked-in inventory")
-    verify_manifest(archive, fresh=False)
-    verify_manifest(stage62, fresh=True)
-    verify_manifest(stage63, fresh=True)
-    commands = ((archive / "verify_evidence.py",),
+    verify_manifest(archive)
+    verify_manifest(stage62, selection="spsc_stage62",
+                    permanent=stage62.resolve() == (archive / "stage62").resolve())
+    if full:
+        raw = raw if raw is not None else stage63 / RAW_NAME
+        if not raw.is_file():
+            raise ValueError("Full verification requires the restored timer_stage63_raw.u64; supply --raw PATH")
+    verify_manifest(stage63, selection="timer_stage63", raw=raw,
+                    permanent=stage63.resolve() == (archive / "stage63").resolve())
+    timer_mode = ("--raw", raw) if full else ("--summary-only",)
+    commands = ((ARCHIVE / "verify_evidence.py", "--historical-only", "--archive", archive),
                 (SCRIPTS / "spsc_stage62_report.py", stage62, "--verify"),
-                (SCRIPTS / "timer_stage63_report.py", stage63, "--verify"))
+                (SCRIPTS / "timer_stage63_report.py", stage63, "--verify", *timer_mode))
     for script, *options in commands:
         result = subprocess.run([sys.executable, "-B", str(script), *map(str, options)],
                                 capture_output=True, text=True)
         if result.returncode:
             raise ValueError(f"{script.name} rejected evidence:\n{result.stderr.strip()}")
+    timer = read_json(stage63 / "timer_stage63_runs.json")
+    if (len(timer["overhead_batches"]) != 120 or len(timer["distributions"]) != 30
+            or sum(int(row["samples"]) for row in timer["distributions"]) != 30_000_000
+            or timer["calibrated_conversion_available"] is not False):
+        raise ValueError("Stage 6.3 closeout requires 120 batches, 30 million samples and rejected calibration")
 
 
 def groups(rows, *fields):
@@ -134,15 +191,16 @@ def render(archive, stage62, stage63):
     yield r"""## Reproduce
 
 ```bash
-python3 lowlat/scripts/benchmark_summary.py \
-  --stage62 "$stage62" --stage63 "$stage63" > /tmp/lowlat-benchmark-summary.md
-cmp /tmp/lowlat-benchmark-summary.md lowlat/docs/benchmarks/benchmark_summary.md
+summary=$(mktemp)
+python3 lowlat/scripts/benchmark_summary.py > "$summary"
+cmp "$summary" lowlat/docs/benchmarks/benchmark_summary.md
 ```
 
-Set `stage62` and `stage63` to the verified run directories listed in the
-[inventory](benchmark_inventory.md). The same command accepts an exact
-backup or a future permanent archive. `--archive` selects the historical
-archive; its checksum inventory must match the checked-in archive.
+The default inputs are the repository-resident Stage 6.2 and Stage 6.3
+archives. Use `--stage62` and `--stage63` to select a verified original run
+or an exact backup. `--archive` can select a copy of the historical archive
+with the same checksum inventory. Summary verification does not require the
+external raw samples. Use `--full --raw PATH` to verify restored samples too.
 
 ## Cross-component comparison
 
@@ -327,12 +385,24 @@ costs; the clock operations have different ordering and time-unit semantics.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, default=ARCHIVE, help="verified Stage 3–5 archive")
-    parser.add_argument("--stage62", type=Path, required=True, help="fresh Stage 6.2 run or exact backup")
-    parser.add_argument("--stage63", type=Path, required=True, help="fresh Stage 6.3 run or exact backup")
+    parser.add_argument("--stage62", type=Path, help="Stage 6.2 archive, fresh run, or exact backup")
+    parser.add_argument("--stage63", type=Path, help="Stage 6.3 archive, fresh run, or exact backup")
+    parser.add_argument("--verify-only", action="store_true", help="check the archives without printing tables")
+    parser.add_argument("--full", action="store_true", help="also verify all raw Stage 6.3 samples")
+    parser.add_argument("--raw", type=Path, help="path to restored uint64 samples (requires --full)")
     args = parser.parse_args()
+    if args.raw and not args.full:
+        parser.error("--raw requires --full")
+    stage62 = args.stage62 or args.archive / "stage62"
+    stage63 = args.stage63 or args.archive / "stage63"
     try:
-        validate(args.archive, args.stage62, args.stage63)
-        summary = "\n".join(render(args.archive, args.stage62, args.stage63))
+        validate(args.archive, stage62, stage63, full=args.full, raw=args.raw)
+        scope = ("FULL: original raw checksum and all 30,000,000 samples verified."
+                 if args.full else "SUMMARY ONLY: raw Stage 6.3 samples were not verified.")
+        print(f"Stage 3–6 evidence verified. {scope}", file=sys.stderr)
+        if args.verify_only:
+            return
+        summary = "\n".join(render(args.archive, stage62, stage63))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         parser.exit(1, f"benchmark_summary: {error}\n")
     print(summary)

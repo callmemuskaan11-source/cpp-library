@@ -1,0 +1,5 @@
+(cd /home/muskan/projects/cpp-library && cmake -S /home/muskan/projects/cpp-library/lowlat -B /tmp/lowlat-57-release -G Unix\ Makefiles -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF -DLOWLAT_BUILD_BENCHMARKS=ON -DLOWLAT_SANITIZE= -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
+(cd /home/muskan/projects/cpp-library && cmake --build /tmp/lowlat-57-release --config Release --parallel 3 --target bench_timer_stage63)
+(cd /tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd && timeout --kill-after=15s 120s /tmp/lowlat-57-release/benchmarks/bench_timer_stage63)
+(cd /tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd && objdump -Cd --no-show-raw-insn /tmp/lowlat-57-release/benchmarks/bench_timer_stage63)
+(cd /tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd && python3 /home/muskan/projects/cpp-library/lowlat/scripts/timer_stage63_report.py /tmp/lowlat-stage63/fresh-20261215T094459Z-c9KdKpxd)

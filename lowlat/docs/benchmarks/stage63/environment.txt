@@ -1,0 +1,117 @@
+timestamp_utc=2026-12-15T09:44:59Z
+build_type=Release
+cxx_standard=17
+lowlat_sanitize=off
+selection=timer_stage63
+benchmark_timeout_seconds=120
+git_commit=cb27f6abee03327eaaa6f50e857e0b36ad86fc5c
+
+[git status]
+## main...origin/main
+ M .github/workflows/tsan.yml
+ M lowlat/benchmarks/CMakeLists.txt
+ M lowlat/scripts/run_benchmarks.sh
+ M lowlat/tests/CMakeLists.txt
+?? lowlat/benchmarks/bench_timer_stage63.cpp
+?? lowlat/benchmarks/tsc_clock.hpp
+?? lowlat/scripts/timer_stage63_report.py
+?? lowlat/tests/test_tsc_clock.cpp
+
+[kernel]
+Linux DESKTOP-2TUKRH6 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+wsl_detected=yes
+
+[os]
+PRETTY_NAME="Ubuntu 24.04.5 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.5 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=noble
+LOGO=ubuntu-logo
+
+[topology]
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           39 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Core(TM) i7-5600U CPU @ 2.60GHz
+CPU family:                              6
+Model:                                   61
+Thread(s) per core:                      2
+Core(s) per socket:                      2
+Socket(s):                               1
+Stepping:                                4
+BogoMIPS:                                5187.98
+Flags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm arch_perfmon rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch pti ssbd ibrs ibpb stibp fsgsbase bmi1 hle avx2 smep bmi2 erms invpcid rtm rdseed adx smap xsaveopt md_clear flush_l1d arch_capabilities
+Hypervisor vendor:                       Microsoft
+Virtualization type:                     full
+L1d cache:                               64 KiB (2 instances)
+L1i cache:                               64 KiB (2 instances)
+L2 cache:                                512 KiB (2 instances)
+L3 cache:                                4 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-3
+Vulnerability Gather data sampling:      Not affected
+Vulnerability Ghostwrite:                Not affected
+Vulnerability Indirect target selection: Mitigation; Aligned branch/return thunks
+Vulnerability Itlb multihit:             KVM: Mitigation: VMX unsupported
+Vulnerability L1tf:                      Mitigation; PTE Inversion
+Vulnerability Mds:                       Mitigation; Clear CPU buffers; SMT Host state unknown
+Vulnerability Meltdown:                  Mitigation; PTI
+Vulnerability Mmio stale data:           Not affected
+Vulnerability Old microcode:             Not affected
+Vulnerability Reg file data sampling:    Not affected
+Vulnerability Retbleed:                  Not affected
+Vulnerability Spec rstack overflow:      Not affected
+Vulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl
+Vulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization
+Vulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP conditional; RSB filling; PBRSB-eIBRS Not affected; BHI Retpoline
+Vulnerability Srbds:                     Unknown: Dependent on hypervisor status
+Vulnerability Tsa:                       Not affected
+Vulnerability Tsx async abort:           Mitigation; Clear CPU buffers; SMT Host state unknown
+Vulnerability Vmscape:                   Not affected
+
+[available CPUs]
+Cpus_allowed_list:	0-3
+
+[requested affinity and output environment]
+LOWLAT_PIN=\<unset\>
+LOWLAT_PRODUCER_CPU=\<unset\>
+LOWLAT_CONSUMER_CPU=\<unset\>
+LOWLAT_POOL_CPU=\<unset\>
+TMPDIR=\<unset\>
+
+[frequency controls, read only]
+No readable guest governor or turbo controls
+
+[CMake]
+cmake version 3.28.3
+
+CMake suite maintained and supported by Kitware (kitware.com/cmake).
+CMAKE_BUILD_TYPE:STRING=Release
+CMAKE_CXX_COMPILER:FILEPATH=/usr/bin/c++
+LOWLAT_BUILD_BENCHMARKS:BOOL=ON
+LOWLAT_SANITIZE:STRING=
+-- Google Benchmark version: v1.9.1, normalized to 1.9.1
+
+[timer_stage63 runtime linkage]
+	linux-vdso.so.1 (0x000071a9d7473000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x000071a9d7000000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000071a9d742c000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000071a9d6c00000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000071a9d7343000)
+	/lib64/ld-linux-x86-64.so.2 (0x000071a9d7475000)
+glibc 2.39
+libc6:amd64	2.39-0ubuntu8.13
+libgcc-s1:amd64	14.2.0-4ubuntu2~24.04.1
+libstdc++6:amd64	14.2.0-4ubuntu2~24.04.1

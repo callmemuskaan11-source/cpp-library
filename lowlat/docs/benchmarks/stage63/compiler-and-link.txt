@@ -1,0 +1,8 @@
+[timer_stage63]
+/usr/bin/c++  -I/home/muskan/projects/cpp-library/lowlat/include -O3 -DNDEBUG -std=c++17 -Wall -Wextra -Wpedantic -Werror -o CMakeFiles/bench_timer_stage63.dir/bench_timer_stage63.cpp.o -c /home/muskan/projects/cpp-library/lowlat/benchmarks/bench_timer_stage63.cpp
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/bench_timer_stage63.dir/bench_timer_stage63.cpp.o -o bench_timer_stage63 
+c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+

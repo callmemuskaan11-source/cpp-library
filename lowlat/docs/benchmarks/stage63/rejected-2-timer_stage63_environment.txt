@@ -1,0 +1,16 @@
+x86=1
+intel=1
+rdtsc=1
+rdtscp=1
+invariant_tsc=0
+sse2=1
+hypervisor=1
+linux_user_tsc_allowed=1
+cpuid_crystal_hz=0
+cpuid_numerator=0
+cpuid_denominator=0
+cpuid_base_mhz=0
+verified_cpu=0
+observed_tsc_aux=0
+median_calibrated_hz=2758430326.38342222129
+pre_post_relative_spread=0.00617329502639254665953
