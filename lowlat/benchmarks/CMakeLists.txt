@@ -19,3 +19,6 @@ target_link_libraries(bench_spsc PRIVATE lowlat benchmark::benchmark Threads::Th
 
 add_executable(bench_pool bench_pool.cpp)
 target_link_libraries(bench_pool PRIVATE lowlat benchmark::benchmark)
+
+add_executable(bench_logger bench_logger.cpp)
+target_link_libraries(bench_logger PRIVATE lowlat benchmark::benchmark Threads::Threads)
